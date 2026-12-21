@@ -52,6 +52,7 @@ On the Radeon, llama.cpp's Vulkan kernels already read weights at 80 to 85% of t
 | Fast hand-off between cards (patches 0003, 0007) | A copy between a Vulkan card and a CUDA card waits once instead of three times | Part of Qwen's 26.4 to 22.6 s worker turn |
 | Engine's own 1080 Ti kernels (patch 0008) | q4_K kernels for Pascal: 16-byte loads, and a multi-token kernel that reads each weight once for all drafted tokens | 1080 Ti 27.1 to 24.6 ms per token; then turn 25.2 to 24.6 s at equal thinking |
 | Prompt pieces (pipeline parallelism) | Cuts each prompt into 384-token pieces so both cards read it at the same time | First token 6.3 to 5.65 s |
+| Restart points every 2,048 prompt tokens (patch 0010) | Glimmer's sliding-window layers let llama.cpp reuse a held prompt only back to a saved restart point; it now saves one every 2,048 tokens, and `./install.sh live` shows where a new prompt stops matching | A new Hermes job's first read: 35 to 45 s down to 4 to 7 s, once the agent's prompt was made stable up to its tool list |
 | Pascal crash fix (patch 0006) | A fused kernel used more registers than the 1080 Ti allows on models wider than 2,048 | Glimmer runs on the 1080 Ti at all |
 | Per-layer card choice (patch 0002) | Puts whole layers, with their cache, on a named card | Used by the Qwen tuner |
 | Agent-friendly serving | Prompt cache in RAM, context checkpoints, a side model on a spare card for chat titles | The chat is not re-read after a side request |
