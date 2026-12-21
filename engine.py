@@ -4301,6 +4301,29 @@ def cmd_two_workers(args):
     say(f"\n  Report: {report}\nDone. Send two-workers-results.md back.")
 
 
+def restart_engine():
+    """restart duo-engine.service, if it runs, and wait until it answers"""
+    if shutil.which("systemctl"):
+        st = subprocess.run(["systemctl", "--user", "is-active", "duo-engine.service"], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True).stdout.strip()
+        if st == "active":
+            say("Restarting duo-engine.service so it loads the model now (about a minute).")
+            run(["systemctl", "--user", "restart", "duo-engine.service"])
+            for _ in range(180):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3) as r:
+                        if r.status == 200:
+                            say(f"The engine is up on port {PORT}.")
+                            break
+                except (urllib.error.URLError, OSError, ConnectionError):
+                    pass
+                time.sleep(2)
+            else:
+                say("The engine didn't answer within 6 minutes: journalctl --user -u duo-engine -n 50 shows why.")
+        else:
+            say("duo-engine.service isn't running. Start it with: systemctl --user start duo-engine.service")
+
+
 GLIMMER_WRAPPER = "# duo-engine: Hermes runs Glimmer"
 
 
@@ -4330,25 +4353,7 @@ def cmd_use(args, which):
         else:
             shutil.copy2(sq, se)
             say("start-engine.sh runs Qwen again (from start-engine-qwen.sh).")
-    if shutil.which("systemctl"):
-        st = subprocess.run(["systemctl", "--user", "is-active", "duo-engine.service"], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True).stdout.strip()
-        if st == "active":
-            say("Restarting duo-engine.service so it loads the model now (about a minute).")
-            run(["systemctl", "--user", "restart", "duo-engine.service"])
-            for _ in range(180):
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3) as r:
-                        if r.status == 200:
-                            say(f"The engine is up on port {PORT}.")
-                            break
-                except (urllib.error.URLError, OSError, ConnectionError):
-                    pass
-                time.sleep(2)
-            else:
-                say("The engine didn't answer within 6 minutes: journalctl --user -u duo-engine -n 50 shows why.")
-        else:
-            say("duo-engine.service isn't running. Start it with: systemctl --user start duo-engine.service")
+    restart_engine()
 
 
 LIVE_RE = {
@@ -4396,6 +4401,8 @@ def cmd_live(args):
                 when = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             except ValueError:
                 when = None
+            if "cache_reuse is not supported" in line or "cache reuse is not supported" in line:
+                print("  note: the engine says --cache-reuse can't work here: " + line.split(": ", 1)[-1].strip()[-160:], flush=True)
             for kind, rx in LIVE_RE.items():
                 m = rx.search(line)
                 if not m:
@@ -4426,6 +4433,30 @@ def cmd_live(args):
         pass
     finally:
         p.terminate()
+
+
+
+def cmd_cache_reuse(args):
+    """--cache-reuse N in start-glimmer.sh: when a new chat's prompt differs from the one the engine holds only in a few
+    places (a date, a task id), the matching stretches after the difference are shifted into place instead of read again.
+    0 takes it out"""
+    sg = ROOT / "start-glimmer.sh"
+    if not sg.exists():
+        die("no start-glimmer.sh yet: run ./install.sh glimmer-tune first")
+    n = args.n
+    if n < 0:
+        die("give 0 (off) or a chunk size such as 256")
+    lines = sg.read_text().splitlines()
+    at = next((i for i, l in enumerate(lines) if l.startswith("exec ")), None)
+    if at is None:
+        die("start-glimmer.sh has no exec line")
+    line = re.sub(r"\s--cache-reuse\s+\d+", "", lines[at])
+    if n:
+        line = line.replace(" --host ", f" --cache-reuse {n} --host ", 1) if " --host " in line else line + f" --cache-reuse {n}"
+    lines[at] = line
+    sg.write_text("\n".join(lines) + "\n")
+    say(f"start-glimmer.sh: --cache-reuse {n}" if n else "start-glimmer.sh: --cache-reuse taken out")
+    restart_engine()
 
 
 def cmd_rebuild(args):
@@ -4480,6 +4511,8 @@ def main():
     sub.add_parser("kernel-bench", help="how fast each card's kernels read each weight type, against its memory speed")
     lv = sub.add_parser("live", help="every request the engine serves, from its journal: reused, read, written, speed (Ctrl+C to stop)")
     lv.add_argument("--since", help='show past requests instead of following, e.g. --since "2 hours ago"')
+    cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
+    cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
     sub.add_parser("use-glimmer", help="make start-engine.sh (Hermes' engine) run Glimmer; the Qwen script is kept")
     sub.add_parser("use-qwen", help="make start-engine.sh run Qwen again")
     sub.add_parser("two-workers", help="two Glimmer workers at once (-np 2, one shared context pool) against one at a time")
@@ -4504,6 +4537,9 @@ def main():
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
         i = argv.index("kernel-set")
         argv = argv[:i] + argv[i + 3:] + argv[i:i + 3]
+    if "cache-reuse" in argv:  # one number of its own
+        i = argv.index("cache-reuse")
+        argv = argv[:i] + argv[i + 2:] + argv[i:i + 2]
     args = ap.parse_args(argv)
     if sys.platform != "linux":
         die("this engine is for the Linux desktop")
@@ -4539,6 +4575,8 @@ def main():
         cmd_kernel_set(args)
     elif args.cmd == "two-workers":
         cmd_two_workers(args)
+    elif args.cmd == "cache-reuse":
+        cmd_cache_reuse(args)
     elif args.cmd == "live":
         cmd_live(args)
     elif args.cmd in ("use-glimmer", "use-qwen"):
