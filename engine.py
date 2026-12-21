@@ -4514,6 +4514,260 @@ def cmd_ideas(args):
     say(f"All three in {out.name}. Send me that file.")
 
 
+# ---------------------------------------------------------------- glimmer-baseline: Ethan's five-hypothesis plan
+
+AGENT_FILES = {
+    "calc.py": ("def average(values):\n"
+                "    total = 0\n"
+                "    for v in values:\n"
+                "        total += v\n"
+                "    return total // len(values)\n\n"
+                "def median(values):\n"
+                "    s = sorted(values)\n"
+                "    return s[len(s) // 2]\n"),
+    "test_calc.py": ("from calc import average, median\n\n"
+                     "assert average([1, 2]) == 1.5\n"
+                     "assert average([]) == 0\n"
+                     "assert median([3, 1, 2]) == 2\n"
+                     "assert median([4, 1, 3, 2]) == 2.5\n"
+                     "print('all tests pass')\n"),
+}
+AGENT_TOOLS = [
+    {"type": "function", "function": {"name": "read_file", "description": "Read a file in the project",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Replace a file's whole content",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                                                     "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "run_tests", "description": "Run test_calc.py and return its output",
+                                      "parameters": {"type": "object", "properties": {}}}},
+]
+AGENT_TASK = ("The tests in test_calc.py fail. Find and fix the bugs in calc.py (do not change the tests). Use the tools: "
+              "read the files, write the fixed calc.py, and run the tests. When they pass, say DONE.")
+
+
+def agent_task(url, extra=None, max_steps=8):
+    """a small coding loop with real tool calls: the model reads, fixes and tests a file; the tests run in a temporary
+    folder with python -I and a 20 s limit. Counts model calls, broken tool calls and the whole time"""
+    import tempfile
+    files = dict(AGENT_FILES)
+    msgs = [{"role": "system", "content": "You are a coding agent. Use the tools to work; keep answers short."},
+            {"role": "user", "content": AGENT_TASK}]
+    t0 = time.time()
+    steps = bad = written = 0
+    passed = False
+    for _ in range(max_steps):
+        body = {"model": "local", "messages": msgs, "tools": AGENT_TOOLS, "temperature": 0, "max_tokens": 3072}
+        body.update(extra or {})
+        try:
+            r = post(url + "/v1/chat/completions", body)
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:200], "steps": steps, "seconds": round(time.time() - t0, 1)}
+        steps += 1
+        written += (r.get("usage") or {}).get("completion_tokens") or 0
+        msg = (r.get("choices") or [{}])[0].get("message") or {}
+        calls = msg.get("tool_calls") or []
+        msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls} if calls else
+                    {"role": "assistant", "content": msg.get("content") or ""})
+        if not calls:
+            if passed and "DONE" in (msg.get("content") or "").upper():
+                break
+            msgs.append({"role": "user", "content": "Keep going with the tools until the tests pass, then say DONE."})
+            continue
+        for c in calls:
+            fn = c.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                bad += 1
+                out = "error: the arguments were not valid JSON"
+                args = None
+            if args is not None:
+                name = fn.get("name")
+                if name == "read_file":
+                    out = files.get(str(args.get("path", "")).lstrip("./"), "error: no such file")
+                elif name == "write_file" and args.get("path", "").lstrip("./") == "calc.py" and isinstance(args.get("content"), str):
+                    files["calc.py"] = args["content"]
+                    out = "written"
+                elif name == "write_file":
+                    out = "error: only calc.py may be changed"
+                elif name == "run_tests":
+                    with tempfile.TemporaryDirectory() as d:
+                        for k, v in files.items():
+                            Path(d, k).write_text(v)
+                        try:
+                            p = subprocess.run([sys.executable or "python3", "-I", "test_calc.py"], cwd=d, capture_output=True,
+                                               text=True, timeout=20)
+                            out = (p.stdout + p.stderr)[-1500:] or "(no output)"
+                            passed = p.returncode == 0 and "all tests pass" in p.stdout
+                        except subprocess.TimeoutExpired:
+                            out = "error: the tests took over 20 s"
+                else:
+                    bad += 1
+                    out = f"error: no tool named {name}"
+            msgs.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": out})
+    return {"ok": passed, "steps": steps, "bad_calls": bad, "seconds": round(time.time() - t0, 1), "written": written}
+
+
+SPEC_FLAGS = ("--spec-type", "-md", "--model-draft", "--spec-draft-model", "--spec-draft-n-max", "--spec-draft-n-min",
+              "--spec-draft-p-min", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl", "-devd",
+              "--device-draft", "--spec-draft-device", "-cd", "--ctx-size-draft", "-ctkd", "-ctvd")
+DRAFT_PLACE = ("-devd", "--device-draft", "--spec-draft-device", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl")
+
+
+def no_spec(argv):
+    a = list(argv)
+    for f in SPEC_FLAGS:
+        while f in a:
+            a = drop_opt(a, f)
+    return a
+
+
+def one_card(argv, dev, ctx):
+    """everything on one card: the layer split, other devices and overrides taken out, --fit fills the card and puts
+    whatever doesn't fit in system RAM"""
+    a = list(argv)
+    for f in ("-ts", "--tensor-split", "-sm", "--split-mode", "--device", "-dev", "-ngl", "--n-gpu-layers", "--fit",
+              "--fit-target", "-ot", "--override-tensor", "-c", "--ctx-size", "-mg", "--main-gpu"):
+        while f in a:
+            a = drop_opt(a, f)
+    a += ["--device", dev, "--fit", "on", "-c", str(ctx)]
+    if "--spec-type" in a:
+        for f in DRAFT_PLACE:
+            while f in a:
+                a = drop_opt(a, f)
+        a += ["-devd", dev, "-ngld", "999"]
+    return a
+
+
+def gap_timing(txt):
+    rows = [(float(a), float(b), float(c)) for a, b, c in
+            re.findall(r"duo gap timing: \d+ decodes, in decode ([\d.]+) ms avg, cards idle between decodes ([\d.]+) ms avg over \d+ gaps, idle share ([\d.]+)%", txt)]
+    if len(rows) > 2:
+        rows = rows[1:]
+    if not rows:
+        return {}
+    n = len(rows)
+    return {"decode_ms": round(sum(r[0] for r in rows) / n, 2), "gap_ms": round(sum(r[1] for r in rows) / n, 3),
+            "idle_pct": round(sum(r[2] for r in rows) / n, 1)}
+
+
+def kv_split(txt):
+    """the target model's KV memory: global-attention layers and sliding-window layers, in MiB"""
+    out = {}
+    m = re.search(r"creating non-SWA KV cache, size = (\d+) cells.*?llama_kv_cache: size = +([\d.]+) MiB \( *\d+ cells, +(\d+) layers", txt, re.S)
+    if m:
+        out["global_cells"], out["global_mib"], out["global_layers"] = int(m.group(1)), float(m.group(2)), int(m.group(3))
+    m = re.search(r"creating +SWA KV cache, size = (\d+) cells.*?llama_kv_cache: size = +([\d.]+) MiB \( *\d+ cells, +(\d+) layers", txt, re.S)
+    if m:
+        out["swa_cells"], out["swa_mib"], out["swa_layers"] = int(m.group(1)), float(m.group(2)), int(m.group(3))
+    return out
+
+
+def mean_len(txt):
+    v = [float(x) for x in re.findall(r"draft acceptance = [\d.]+ \( *\d+ accepted / *\d+ generated\), mean len = +([\d.]+)", txt)]
+    return round(sum(v) / len(v), 2) if v else None
+
+
+def cmd_glimmer_baseline(args):
+    """Ethan's five-hypothesis plan for Glimmer 1.5 on one consumer card (ideas/GLIMMER-PLAN.md): the baseline table,
+    with the drafter on and off, on both cards and on the Radeon alone, the drafter on the CPU (H4), and the
+    sliding-window KV memory at 8K, 16K and 32K (H3)"""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    if not amd:
+        die("the Radeon isn't visible to the engine")
+    genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    base = set_opt(cur["argv"], "-lv", "4")
+    ctx1 = args.ctx if args.ctx != 131072 else 32768
+    plan = [
+        ("duo-dflash", "both cards, DFlash-2 on (start-glimmer.sh now)", base),
+        ("duo-plain", "both cards, no drafter", no_spec(base)),
+        ("one-dflash", f"Radeon alone, {ctx1 // 1024}K context, DFlash-2 on the Radeon", one_card(base, amd["id"], ctx1)),
+        ("one-plain", f"Radeon alone, {ctx1 // 1024}K context, no drafter", one_card(no_spec(base), amd["id"], ctx1)),
+        ("one-dflash-n8", f"Radeon alone, {ctx1 // 1024}K context, DFlash-2 drafting 8 ahead (H1 block size)",
+         set_opt(one_card(base, amd["id"], ctx1), "--spec-draft-n-max", "8")),
+        ("one-cpudraft", f"Radeon alone, {ctx1 // 1024}K context, DFlash-2 on the CPU (H4)",
+         set_opt(set_opt(one_card(base, amd["id"], ctx1), "-ngld", "0"), "-devd", "none")),
+    ]
+    rows = []
+    for name, desc, argv in plan:
+        r = quick_probe(name, desc, argv, genv, bin_dir, gmodel, logs, args.scale, amd["id"], extra=gextra, prefix="base",
+                        while_up=lambda: card_mem(main_nv["uuid"] if main_nv else None))
+        if r.get("ok"):
+            try:
+                with Server(bin_dir, gmodel, argv, genv, logs / f"base-{name}-agent.log") as s:
+                    r["tools"] = tool_call_check(s.url, gextra)
+                    r["agent"] = [agent_task(s.url, gextra) for _ in range(2)]
+                txt = (logs / f"base-{name}.log").read_text(errors="replace") + (logs / f"base-{name}-agent.log").read_text(errors="replace")
+                r["gap"] = gap_timing(txt)
+                r["kv"] = kv_split(txt)
+                r["mean_len"] = mean_len(txt)
+                r["offloaded"] = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", txt)[:1]
+            except Exception as e:
+                r["agent_error"] = str(e)[-300:]
+            say(f"     tools {r.get('tools', {}).get('score')}/{r.get('tools', {}).get('of')}; agent "
+                + ", ".join(f"{a.get('seconds')} s {'passed' if a.get('ok') else 'failed'} in {a.get('steps')} steps" for a in r.get("agent", []))
+                + f"; idle gap {r.get('gap', {}).get('gap_ms')} ms ({r.get('gap', {}).get('idle_pct')}% of the time); kept per check {r.get('mean_len')}")
+        rows.append(r)
+    # H3: what the sliding-window layers' KV costs as the context grows (load only)
+    kv_rows = []
+    for c in (8192, 16384, 32768, 131072):
+        name = f"kv-{c // 1024}k"
+        log = logs / f"base-{name}.log"
+        try:
+            with Server(bin_dir, gmodel, one_card(no_spec(base), amd["id"], c), genv, log):
+                pass
+            kv_rows.append(dict(kv_split(log.read_text(errors="replace")), ctx=c))
+        except Exception as e:
+            kv_rows.append({"ctx": c, "error": str(e)[-200:]})
+    (work / "glimmer-baseline.json").write_text(json.dumps({"rows": rows, "kv": kv_rows}, indent=1, default=str))
+    L = ["# Glimmer 1.5 baseline for the five-hypothesis plan", "", f"Model: {gmodel.name}. Thinking on, as the worker runs. "
+         "tok/s is writing speed with thinking on; kept per check is the drafted tokens kept plus the model's own, per check; "
+         "idle gap is how long the cards wait between one decode and the next; the 5-step task is a real read, fix and test loop, "
+         "two runs.", "",
+         "| Experiment | GPU | tok/s (thinking) | tok/s (JSON) | kept per check | idle gap | Radeon / 1080 Ti MiB | tool calls right | coding task |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        if not r.get("ok"):
+            L.append(f"| {r['name']} | {r['desc']} | failed: {str(r.get('error', ''))[:80]} | | | | | | |")
+            continue
+        mb = r.get("mib_by_buffer") or {}
+        nvmib = mb.get(nv_cuda["id"]) if nv_cuda else None
+        ag = r.get("agent") or []
+        agt = "; ".join(f"{a.get('seconds')} s, {'passed' if a.get('ok') else 'failed'}" for a in ag)
+        gp = r.get("gap") or {}
+        L.append(f"| {r['name']} | {r['desc']} | {(r.get('think') or {}).get('tps')} | {(r.get('json') or {}).get('tps')} | "
+                 f"{r.get('mean_len') or '-'} | {gp.get('gap_ms', '?')} ms ({gp.get('idle_pct', '?')}%) | {mb.get(amd['id'], '?')} / {nvmib or '-'} | "
+                 f"{(r.get('tools') or {}).get('score')}/{(r.get('tools') or {}).get('of')} | {agt} |")
+    L += ["", "## H3: KV memory by layer type, Radeon alone, no drafter", "",
+          "| context | global layers | global KV | sliding-window layers | sliding-window KV |", "|---|---|---|---|---|"]
+    for k in kv_rows:
+        if k.get("error"):
+            L.append(f"| {k['ctx'] // 1024}K | failed to load | | | |")
+        else:
+            L.append(f"| {k['ctx'] // 1024}K | {k.get('global_layers')} | {k.get('global_mib')} MiB | {k.get('swa_layers')} | "
+                     f"{k.get('swa_mib')} MiB ({k.get('swa_cells')} cells) |")
+    out = ROOT / "glimmer-baseline-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. Send me that file.")
+
+
 GIANT_PAIRS = {
     # name: (giant repos, giant file pattern, small repos, small file pattern, what it is)
     "qwen15": (["Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF", "second-state/Qwen1.5-MoE-A2.7B-Chat-GGUF", "mradermacher/Qwen1.5-MoE-A2.7B-Chat-GGUF"],
@@ -5036,6 +5290,7 @@ def main():
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
+    sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
     sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
     sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
     cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off). On Dec 21 it broke prompt reuse for new Hermes jobs: keep it off")
@@ -5061,7 +5316,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -5117,6 +5372,8 @@ def main():
         cmd_prompt_diff(args)
     elif args.cmd == "moe-time":
         cmd_moe_time(args)
+    elif args.cmd == "glimmer-baseline":
+        cmd_glimmer_baseline(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":

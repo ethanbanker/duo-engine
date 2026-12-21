@@ -1,0 +1,62 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 454d4fe9e..12342c67b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,5 +1,7 @@
+ #include "llama-context.h"
+ 
++#include <optional>
++
+ #include "ggml.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+@@ -2437,7 +2439,49 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+     return false; // all sequences use backend sampling
+ }
+ 
++// duo engine (patch 0012): DUO_GAP_TIMING=N prints, every N decodes, how long each decode took (waited until the cards
++// finish) and how long the cards sat idle between one decode's end and the next one's start: the host's own work per step
++// (sampling, drafting bookkeeping, the server loop). Gaps over 200 ms count as idle between requests and are left out.
++namespace {
++struct duo_gap_timer {
++    static int every() {
++        static const int n = [] { const char * e = getenv("DUO_GAP_TIMING"); return e ? std::max(1, atoi(e)) : 0; }();
++        return n;
++    }
++    llama_context * ctx;
++    int64_t t0;
++    duo_gap_timer(llama_context * c) : ctx(c), t0(ggml_time_us()) {
++        if (last_end() > 0) {
++            const int64_t g = t0 - last_end();
++            if (g < 200000) { gap_us() += g; n_gap()++; }
++        }
++    }
++    ~duo_gap_timer() {
++        ctx->synchronize();
++        const int64_t t1 = ggml_time_us();
++        dec_us() += t1 - t0;
++        last_end() = t1;
++        if (++n() % every() == 0) {
++            LLAMA_LOG_INFO("duo gap timing: %d decodes, in decode %.2f ms avg, cards idle between decodes %.3f ms avg over %d gaps, idle share %.1f%%\n",
++                    n(), dec_us() / 1000.0 / n(), n_gap() ? gap_us() / 1000.0 / n_gap() : 0.0, n_gap(),
++                    100.0 * gap_us() / std::max<int64_t>(1, gap_us() + dec_us()));
++            dec_us() = 0; gap_us() = 0; n() = 0; n_gap() = 0;
++        }
++    }
++    static int64_t & last_end() { static int64_t v = 0; return v; }
++    static int64_t & dec_us()   { static int64_t v = 0; return v; }
++    static int64_t & gap_us()   { static int64_t v = 0; return v; }
++    static int     & n()        { static int v = 0; return v; }
++    static int     & n_gap()    { static int v = 0; return v; }
++};
++}
++
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
++    std::optional<duo_gap_timer> duo_gap;
++    if (duo_gap_timer::every()) {
++        duo_gap.emplace(this);
++    }
++
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
