@@ -4351,6 +4351,78 @@ def cmd_use(args, which):
             say("duo-engine.service isn't running. Start it with: systemctl --user start duo-engine.service")
 
 
+LIVE_RE = {
+    "start": re.compile(r"task (\d+) \| processing task"),
+    "prompt": re.compile(r"task (\d+) \| prompt eval time = +([\d.]+) ms / +(\d+) tokens"),
+    "gen": re.compile(r"task (\d+) \| +eval time = +([\d.]+) ms / +(\d+) tokens"),
+    "draft": re.compile(r"task (\d+) \| draft acceptance = [\d.]+ \( *(\d+) accepted / +(\d+) generated\), mean len = +([\d.]+)"),
+    "stop": re.compile(r"task (\d+) \| stop processing: n_tokens = (\d+)"),
+}
+
+
+def live_row(t):
+    """one finished request: when, how much of the prompt was new or reused, read time, written tokens and speed"""
+    total = t.get("n_ctx", 0)
+    new, gen = t.get("prompt_n", 0), t.get("gen_n", 0)
+    reused = max(0, total - gen - new)
+    rs, ws = t.get("prompt_ms", 0) / 1000, t.get("gen_ms", 0) / 1000
+    flags = []
+    if new > 5000 and reused < new:
+        flags.append("COLD READ")
+    if gen > 4000:
+        flags.append("LONG OUTPUT")
+    if t.get("queued"):
+        flags.append("WAITED")
+    return (f"{t.get('when', '?'):>8}  prompt {new + reused:>7,} ({reused:>7,} reused, {new:>6,} new)  read {rs:6.1f} s  "
+            f"wrote {gen:>6,} in {ws:6.1f} s ({gen / ws if ws else 0:5.1f} tok/s"
+            + (f", {t['mean_len']:.2f} kept/check" if t.get("mean_len") else "") + f")  total {rs + ws:6.1f} s  " + " ".join(flags))
+
+
+def cmd_live(args):
+    """every request the engine serves, from its journal: what was reused, what was read, what was written and how fast.
+    Shows where a live Hermes job's time goes, and flags full re-reads, very long outputs and requests that waited"""
+    unit = "duo-engine.service"
+    cmd = ["journalctl", "--user", "-u", unit, "-o", "short-iso-precise", "--no-pager"]
+    cmd += ["--since", args.since] if args.since else ["-f", "-n", "0"]
+    say(f"Requests served by {unit}" + (f" since {args.since}" if args.since else " from now on (Ctrl+C to stop)") + ":")
+    say("  WAITED = started the moment the one before it ended, so it likely queued behind it")
+    tasks, last_end = {}, None
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        for line in p.stdout:
+            ts = line.split(" ", 1)[0]
+            try:
+                from datetime import datetime
+                when = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except ValueError:
+                when = None
+            for kind, rx in LIVE_RE.items():
+                m = rx.search(line)
+                if not m:
+                    continue
+                t = tasks.setdefault(m.group(1), {})
+                if kind == "start":
+                    t["when"] = when.strftime("%H:%M:%S") if when else "?"
+                    t["queued"] = bool(when and last_end and (when - last_end).total_seconds() < 1.0)
+                elif kind == "prompt":
+                    t["prompt_ms"], t["prompt_n"] = float(m.group(2)), int(m.group(3))
+                elif kind == "gen":
+                    t["gen_ms"], t["gen_n"] = float(m.group(2)), int(m.group(3))
+                elif kind == "draft":
+                    t["mean_len"] = float(m.group(4))
+                elif kind == "stop":
+                    t["n_ctx"] = int(m.group(2))
+                    if "gen_n" in t:
+                        print(live_row(t), flush=True)
+                        last_end = when
+                        tasks.pop(m.group(1), None)
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        p.terminate()
+
+
 def cmd_rebuild(args):
     """build the engine again with the current patches, without the benchmark"""
     work = Path(args.work).expanduser().resolve()
@@ -4401,6 +4473,8 @@ def main():
     sub.add_parser("profile", help="time each GPU step while a prompt is read, with and without the drafters (after dflash)")
     sub.add_parser("rebuild", help="build the engine again with the current patches, without the benchmark")
     sub.add_parser("kernel-bench", help="how fast each card's kernels read each weight type, against its memory speed")
+    lv = sub.add_parser("live", help="every request the engine serves, from its journal: reused, read, written, speed (Ctrl+C to stop)")
+    lv.add_argument("--since", help='show past requests instead of following, e.g. --since "2 hours ago"')
     sub.add_parser("use-glimmer", help="make start-engine.sh (Hermes' engine) run Glimmer; the Qwen script is kept")
     sub.add_parser("use-qwen", help="make start-engine.sh run Qwen again")
     sub.add_parser("two-workers", help="two Glimmer workers at once (-np 2, one shared context pool) against one at a time")
@@ -4460,6 +4534,8 @@ def main():
         cmd_kernel_set(args)
     elif args.cmd == "two-workers":
         cmd_two_workers(args)
+    elif args.cmd == "live":
+        cmd_live(args)
     elif args.cmd in ("use-glimmer", "use-qwen"):
         cmd_use(args, args.cmd[4:])
     elif args.cmd == "prompt-tune":

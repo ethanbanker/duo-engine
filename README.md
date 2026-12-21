@@ -115,6 +115,8 @@ Each one measures on your own cards and only changes a start script when the new
 | `./install.sh two-workers` | Two agent workers at once against one at a time |
 | `./install.sh gaming` | Gaming mode: the small model on the 1080 Ti |
 
+`./install.sh live` prints every request the engine serves while an agent works: how much of the prompt was reused or read again, how long reading and writing took, and which requests waited behind another.
+
 Turns are compared with the model's thinking held at a fixed length, because a different kernel can make the model think a little longer or shorter, and that isn't speed.
 
 ---
