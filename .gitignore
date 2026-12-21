@@ -20,3 +20,6 @@ start-engine-before-speed.sh
 ideas-*-results.md
 ideas-results.md
 widecheck.json
+giant-test-*.jsonl
+giant-test-*.md
+giant-test-results.md

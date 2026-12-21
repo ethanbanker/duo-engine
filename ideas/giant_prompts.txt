@@ -1,0 +1,28 @@
+Write a Python function that parses a CSV file of orders (id, customer, amount, date) and returns total sales per customer, sorted from highest to lowest. Include type hints.
+You are an agent with tools read_file(path), write_file(path, content) and run(cmd). The user asks: "the tests in tests/test_api.py fail with KeyError: 'token'". Decide your next tool call and answer only with the tool call as JSON.
+Explain why a mixture-of-experts language model needs more memory than a dense model with the same speed, in three short paragraphs.
+A train leaves at 9:40 and arrives at 13:05. It stops for 7 minutes at each of 4 stations. How long is it actually moving? Show your reasoning step by step.
+Write a bash script that finds every .log file over 100 MB under /var/log, compresses each with gzip, and prints how much space was saved.
+Summarize the main trade-offs between PostgreSQL and SQLite for a small web app with about 50 users.
+Fix the bug in this code and explain it:\nfunction sum(arr) {\n  let total;\n  for (let i = 0; i <= arr.length; i++) total += arr[i];\n  return total;\n}
+Write a short, friendly email to a landlord asking when the broken heater will be repaired. It has been broken for five days.
+What is the difference between TCP and UDP? Give two real examples where each one is the better choice.
+Write a SQL query that returns the three products with the highest revenue in each category from tables products(id, name, category) and sales(product_id, qty, price).
+Solve: if 3x + 7 = 2x - 5 + 4x, what is x? Check your answer.
+Write a Rust function that reverses the words in a sentence without allocating a new string for each word.
+You are a coding agent. The file config.yaml contains:\nserver:\n  port: 8080\n  host: 0.0.0.0\nlogging:\n  level: info\nThe user wants debug logging and port 9090. Write the full new file.
+Explain how speculative decoding speeds up language model inference, for someone who knows basic programming.
+Give me a 5-day beginner workout plan that needs no equipment, one line per day.
+Write a Python class for an LRU cache with get and put in O(1), with a short test.
+Translate to French and then explain any idioms: "It's raining cats and dogs, so let's call it a day."
+List the steps to set up SSH key login on a Linux server and disable password login, as numbered commands.
+A shop sells pens at 3 for $2 and notebooks at $4.50 each. How much do 12 pens and 5 notebooks cost, with 8% sales tax?
+Write a JSON schema for a user profile with name, email, age (optional, 13-120) and a list of up to 5 tags.
+Describe what happens, step by step, when you type a URL into a browser and press Enter.
+Write a Go HTTP handler that accepts a JSON body {"text": string}, counts the words, and returns {"words": n}. Handle bad input.
+What are three common causes of a memory leak in a long-running Python service, and how would you find each one?
+Write a haiku about debugging at 3 AM, then explain your word choices in two sentences.
+You are an agent. Tool result: {"status": 404, "url": "https://api.example.com/v2/users/42"}. The previous call used /v1/users/42 successfully yesterday. What do you do next? Answer with your reasoning, then the next tool call as JSON.
+Write a regular expression that matches US phone numbers like (555) 123-4567, 555-123-4567 and 5551234567, and explain each part.
+Compare quicksort and mergesort: average and worst case, memory, and when you would choose each.
+Write a Dockerfile for a small Flask app that runs with gunicorn on port 8000, using a slim Python image and no root user.

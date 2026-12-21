@@ -4514,6 +4514,85 @@ def cmd_ideas(args):
     say(f"All three in {out.name}. Send me that file.")
 
 
+GIANT_PAIRS = {
+    # name: (giant repos, giant file pattern, small repos, small file pattern, what it is)
+    "qwen15": (["Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF", "second-state/Qwen1.5-MoE-A2.7B-Chat-GGUF", "mradermacher/Qwen1.5-MoE-A2.7B-Chat-GGUF"],
+               r"q4_k_m", ["Qwen/Qwen1.5-0.5B-Chat-GGUF", "second-state/Qwen1.5-0.5B-Chat-GGUF"], r"q8_0",
+               "Qwen1.5-MoE-A2.7B (60 routed experts + shared experts, like DeepSeek) with Qwen1.5-0.5B on the card"),
+    "qwen3": (["Qwen/Qwen3-30B-A3B-GGUF", "unsloth/Qwen3-30B-A3B-GGUF"], r"q4_k_m",
+              ["Qwen/Qwen3-1.7B-GGUF", "unsloth/Qwen3-1.7B-GGUF"], r"q8_0",
+              "Qwen3-30B-A3B (128 routed experts, no shared expert) with Qwen3-1.7B on the card"),
+}
+
+
+def hf_find(repos, want, search):
+    repo, f = hf_pick(repos, want)
+    if repo:
+        return repo, f
+    try:
+        hits = hf_json(f"https://huggingface.co/api/models?search={urllib.parse.quote(search)}&sort=downloads&limit=10")
+        return hf_pick([h["id"] for h in hits if "gguf" in h["id"].lower()], want)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None, None
+
+
+def cmd_giant_test(args):
+    """the core hypothesis (ideas/CORE.md): a mixture-of-experts giant's routed experts matter for its hard decisions,
+    not for its memory of the easy tokens in between. Downloads a small giant and a card model of the same family,
+    stops the engine while it runs, and writes giant-test-results.md."""
+    work = Path(args.work).expanduser().resolve()
+    (work / "logs").mkdir(parents=True, exist_ok=True)
+    pairs = [p.strip() for p in (args.pair or "qwen15,qwen3").split(",") if p.strip()]
+    plan = []
+    for p in pairs:
+        if p not in GIANT_PAIRS:
+            die(f"unknown pair {p}: choose from {', '.join(GIANT_PAIRS)}")
+        gr, gw, sr, sw, desc = GIANT_PAIRS[p]
+        g = hf_find(gr, gw, gr[0].split("/")[1].replace("-GGUF", "") + " gguf")
+        s_ = hf_find(sr, sw, sr[0].split("/")[1].replace("-GGUF", "") + " gguf")
+        if not g[0] or not s_[0]:
+            die(f"couldn't find the {p} models on huggingface.co")
+        plan.append((p, desc, g, s_))
+    need = 0
+    for p, desc, g, s_ in plan:
+        for repo, f in (g, s_):
+            dest = work / "models" / repo.replace("/", "__") / f["path"]
+            if not (dest.exists() and dest.stat().st_size == f.get("size")):
+                need += f.get("size") or 0
+    say("Core hypothesis test: " + "; ".join(d for _, d, _, _ in plan))
+    if need and not ask(f"  Download {need / 2**30:.1f} GiB of models into {work / 'models'}?", default=True):
+        die("stopped, nothing downloaded")
+    for p, desc, g, s_ in plan:
+        for repo, f in (g, s_):
+            download(repo, f["path"], work / "models" / repo.replace("/", "__") / f["path"], f.get("size") or 0)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    env = lib_env(cfg)
+    log = work / "logs" / "build-giant-test.log"
+    rc, _ = run(["cmake", "--build", bld, "-j", str(args.jobs), "--target", "duo-giant-test"], env=env, log=log)
+    tool = find_bin(bld, "duo-giant-test")
+    if rc or not tool:
+        die(f"the test tool didn't build, see {log}")
+    stop_ollama()  # frees the cards: the engine and its watchers are started again at the end
+    parts = []
+    for p, desc, g, s_ in plan:
+        gm = work / "models" / g[0].replace("/", "__") / g[1]["path"]
+        sm = work / "models" / s_[0].replace("/", "__") / s_[1]["path"]
+        res = ROOT / f"giant-test-{p}.jsonl"
+        say(f"\n{desc}: the giant writes {args.gen} tokens for each of 28 prompts, then each test reads them again (about 10-30 minutes)")
+        rc, _ = run([str(tool), "--giant", gm, "--small", sm, "--prompts", ROOT / "ideas" / "giant_prompts.txt", "--out", res,
+                     "--gen", str(args.gen), "--qs", "0.05,0.1,0.2,0.3"], env=env, log=work / "logs" / f"giant-test-{p}.log")
+        if rc or not res.exists() or not res.read_text().strip():
+            say(f"  the {p} test failed, see {work / 'logs' / f'giant-test-{p}.log'}")
+            continue
+        md = ROOT / f"giant-test-{p}.md"
+        run([sys.executable or "python3", ROOT / "ideas" / "giant_report.py", "--results", res, "--giant", gm, "--label", desc, "--out", md])
+        parts.append(md.read_text())
+    if parts:
+        (ROOT / "giant-test-results.md").write_text("\n\n".join(parts))
+        say("\nAll results in giant-test-results.md. Send me that file.")
+
+
 COPY_FLAGS = r"\s--spec-ngram-mod-n-(match|max|min)\s+\d+"
 
 
@@ -4633,6 +4712,8 @@ def main():
     ap.add_argument("--timing-only", action="store_true", help="glimmer-tune: only time each card's part of a written token")
     ap.add_argument("--kernels", nargs=2, type=int, metavar=("ONE", "CHECKS"), help="kernel-turns: test these 1080 Ti options instead of kernel-bench's choice")
     ap.add_argument("--tensor", action="store_true", help="glimmer-tune: also try tensor parallelism (slower on the 7800 XT + 1080 Ti on Dec 20)")
+    ap.add_argument("--pair", help="giant-test: which model pairs, comma list of qwen15,qwen3 (default both)")
+    ap.add_argument("--gen", type=int, default=256, help="giant-test: tokens the giant writes per prompt")
     ap.add_argument("--hermes-dir", action="append", help="ideas: where Hermes keeps its saved jobs (default ~/.hermes)")
     ap.add_argument("--qwen-draft", help="Qwen4-35B-A3B DFlash-2 draft GGUF you already have")
     ap.add_argument("--gaming-model", help="small model for gaming mode: an Ollama name (default qwen3.5:9b) or a .gguf path")
@@ -4653,6 +4734,7 @@ def main():
     pd.add_argument("state", choices=["on", "off"])
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
+    sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
     sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
     cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off), idea 1's live test")
     cdp.add_argument("state", choices=["on", "off"])
@@ -4677,7 +4759,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -4731,6 +4813,8 @@ def main():
         cmd_checkpoints(args)
     elif args.cmd == "prompt-diff":
         cmd_prompt_diff(args)
+    elif args.cmd == "giant-test":
+        cmd_giant_test(args)
     elif args.cmd == "ideas":
         cmd_ideas(args)
     elif args.cmd == "copy-draft":

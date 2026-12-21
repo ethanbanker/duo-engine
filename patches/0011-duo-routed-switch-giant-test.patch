@@ -1,0 +1,348 @@
+diff --git a/include/llama.h b/include/llama.h
+index a827f525c..fd3d25bf4 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -516,6 +516,12 @@ extern "C" {
+     // Call once at the start of the program
+     LLAMA_API void llama_backend_init(void);
+ 
++    // duo-engine (patch 0011): how much of a mixture-of-experts layer's routed experts the next graphs build.
++    // 0 = all (normal), 1 = none (the always-on part only: attention and shared experts), 2 = only the top routed expert.
++    // Read when a graph is built, so set LLAMA_GRAPH_REUSE_DISABLE=1 when changing it between llama_decode calls.
++    LLAMA_API void llama_duo_set_routed(int mode);
++    LLAMA_API int  llama_duo_get_routed(void);
++
+     // Call once at the end of the program - currently only used for MPI
+     LLAMA_API void llama_backend_free(void);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 167a13688..7d4824c84 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2394,6 +2394,11 @@ ggml_tensor * llm_graph_context::build_ffn(
+     return cur;
+ }
+ 
++static int g_duo_routed = 0;
++
++void llama_duo_set_routed(int mode) { g_duo_routed = mode; }
++int  llama_duo_get_routed(void)     { return g_duo_routed; }
++
+ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * cur,
+          ggml_tensor * gate_inp,
+@@ -2460,6 +2465,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+                float   post_exp_norm_eps) const {
++    if (g_duo_routed == 1) {
++        // duo-engine: skip the routed experts; the caller adds the shared experts as usual
++        return ggml_scale(ctx0, cur, 0.0f);
++    }
++    if (g_duo_routed == 2) {
++        n_expert_used = 1;
++    }
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+@@ -2832,7 +2844,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
++    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), (uint32_t) n_expert_used);
+     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+ 
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df25..a2c48b1cf 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+         add_subdirectory(server)
+     endif()
+     add_subdirectory(tokenize)
++    add_subdirectory(duo-giant-test)
+     add_subdirectory(tts)
+     add_subdirectory(mtmd)
+     if (GGML_RPC)
+diff --git a/tools/duo-giant-test/CMakeLists.txt b/tools/duo-giant-test/CMakeLists.txt
+new file mode 100644
+index 000000000..8c7078537
+--- /dev/null
++++ b/tools/duo-giant-test/CMakeLists.txt
+@@ -0,0 +1,6 @@
++set(TARGET duo-giant-test)
++add_executable(${TARGET} duo-giant-test.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++target_compile_options(${TARGET} PRIVATE -Wno-deprecated-declarations)
+diff --git a/tools/duo-giant-test/duo-giant-test.cpp b/tools/duo-giant-test/duo-giant-test.cpp
+new file mode 100644
+index 000000000..a9129dce2
+--- /dev/null
++++ b/tools/duo-giant-test/duo-giant-test.cpp
+@@ -0,0 +1,262 @@
++// duo-giant-test: does a mixture-of-experts "giant" still decide the hard tokens the same way if its memory (KV cache)
++// of the easy tokens in between was built without its routed experts?
++//
++// For each prompt: the giant writes an answer (greedy). Then, on that exact text:
++//   - the small model reads it and says, position by position, what it would write and how unsure it is;
++//   - the giant reads it normally (the reference);
++//   - for each share q of the most uncertain positions (by the small model), the giant reads it again with its routed
++//     experts switched off on every other position (variants: off entirely, or only its top expert), and full on the
++//     hard positions, where its next-token choice is compared with the reference.
++// Output: one JSON line per prompt.
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++static void die(const char * m) { fprintf(stderr, "duo-giant-test: %s\n", m); exit(1); }
++
++struct Args {
++    std::string giant, small, prompts, out;
++    int gen = 256, ngl = 99, ngl_small = 99, threads = 0;
++    std::vector<double> qs = {0.05, 0.10, 0.20, 0.30};
++};
++
++static std::vector<llama_token> tokenize(const llama_vocab * v, const std::string & s, bool special) {
++    int n = -llama_tokenize(v, s.c_str(), (int) s.size(), nullptr, 0, special, true);
++    std::vector<llama_token> t(std::max(n, 0));
++    if (n > 0) llama_tokenize(v, s.c_str(), (int) s.size(), t.data(), n, special, true);
++    return t;
++}
++
++static std::string chat(const llama_model * m, const std::string & user) {
++    const char * tmpl = llama_model_chat_template(m, nullptr);
++    llama_chat_message msg = {"user", user.c_str()};
++    std::vector<char> buf(user.size() * 2 + 4096);
++    int n = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int) buf.size());
++    if (n < 0) return user;
++    if (n > (int) buf.size()) { buf.resize(n); llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), n); }
++    return std::string(buf.data(), n);
++}
++
++// feeds toks[a..b) at positions a..b; asks for logits where want(pos) is true; returns rows in order
++struct Runner {
++    llama_context * ctx;
++    int n_vocab;
++    int n_batch;
++    llama_batch batch;
++    Runner(llama_context * c, int nv) : ctx(c), n_vocab(nv) {
++        n_batch = (int) llama_n_batch(c);
++        batch = llama_batch_init(n_batch, 0, 1);
++    }
++    ~Runner() { llama_batch_free(batch); }
++    void reset() { llama_memory_clear(llama_get_memory(ctx), true); }
++    template <class F>
++    void feed(const std::vector<llama_token> & toks, int a, int b, F want, std::vector<std::vector<float>> * rows) {
++        for (int s = a; s < b; s += n_batch) {
++            int e = std::min(b, s + n_batch);
++            batch.n_tokens = 0;
++            std::vector<int> outs;
++            for (int i = s; i < e; i++) {
++                int k = batch.n_tokens++;
++                batch.token[k] = toks[i];
++                batch.pos[k] = i;
++                batch.n_seq_id[k] = 1;
++                batch.seq_id[k][0] = 0;
++                batch.logits[k] = want(i) ? 1 : 0;
++                if (batch.logits[k]) outs.push_back(k);
++            }
++            if (llama_decode(ctx, batch) != 0) die("llama_decode failed");
++            if (rows) for (int k : outs) {
++                const float * l = llama_get_logits_ith(ctx, k);
++                rows->emplace_back(l, l + n_vocab);
++            }
++        }
++    }
++};
++
++static void logsoftmax(std::vector<float> & x) {
++    float mx = *std::max_element(x.begin(), x.end());
++    double s = 0;
++    for (float v : x) s += std::exp((double) v - mx);
++    float lz = mx + (float) std::log(s);
++    for (float & v : x) v -= lz;
++}
++static int argmax(const std::vector<float> & x) { return (int) (std::max_element(x.begin(), x.end()) - x.begin()); }
++static double entropy(const std::vector<float> & lp) {
++    double h = 0;
++    for (float v : lp) if (v > -30) h -= std::exp((double) v) * v;
++    return h;
++}
++static double kl(const std::vector<float> & p, const std::vector<float> & q) {  // KL(p || q), both log-probs
++    double k = 0;
++    for (size_t i = 0; i < p.size(); i++) if (p[i] > -30) k += std::exp((double) p[i]) * (p[i] - q[i]);
++    return k;
++}
++
++int main(int argc, char ** argv) {
++    Args a;
++    for (int i = 1; i < argc; i++) {
++        std::string k = argv[i];
++        auto nx = [&]() { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
++        if (k == "--giant") a.giant = nx();
++        else if (k == "--small") a.small = nx();
++        else if (k == "--prompts") a.prompts = nx();
++        else if (k == "--out") a.out = nx();
++        else if (k == "--gen") a.gen = std::stoi(nx());
++        else if (k == "--ngl") a.ngl = std::stoi(nx());
++        else if (k == "--ngl-small") a.ngl_small = std::stoi(nx());
++        else if (k == "--threads") a.threads = std::stoi(nx());
++        else if (k == "--qs") {
++            a.qs.clear();
++            std::string v = nx();
++            for (size_t p = 0; p < v.size();) { size_t c = v.find(',', p); a.qs.push_back(std::stod(v.substr(p, c - p))); if (c == std::string::npos) break; p = c + 1; }
++        } else die(("unknown option " + k).c_str());
++    }
++    if (a.giant.empty() || a.small.empty() || a.prompts.empty() || a.out.empty()) die("need --giant --small --prompts --out");
++    setenv("LLAMA_GRAPH_REUSE_DISABLE", "1", 1);
++    llama_backend_init();
++
++    auto mp = llama_model_default_params(); mp.n_gpu_layers = a.ngl;
++    llama_model * G = llama_model_load_from_file(a.giant.c_str(), mp);
++    if (!G) die("could not load the giant");
++    auto ms = llama_model_default_params(); ms.n_gpu_layers = a.ngl_small;
++    llama_model * S = llama_model_load_from_file(a.small.c_str(), ms);
++    if (!S) die("could not load the small model");
++    const llama_vocab * vg = llama_model_get_vocab(G);
++    const llama_vocab * vs = llama_model_get_vocab(S);
++    {
++        auto t1 = tokenize(vg, "def f(x):\n    return {\"a\": x * 2}  # Hello, world 12345", false);
++        auto t2 = tokenize(vs, "def f(x):\n    return {\"a\": x * 2}  # Hello, world 12345", false);
++        if (t1 != t2) die("the two models don't share a tokenizer");
++    }
++    const int nv = std::min(llama_vocab_n_tokens(vg), llama_vocab_n_tokens(vs));
++
++    std::vector<std::string> prompts;
++    { std::ifstream f(a.prompts); std::string l; while (std::getline(f, l)) if (!l.empty()) {
++        std::string u; for (size_t i = 0; i < l.size(); i++) { if (l[i] == '\\' && i + 1 < l.size() && l[i + 1] == 'n') { u += '\n'; i++; } else u += l[i]; }
++        prompts.push_back(u); } }
++
++    auto mk = [&](llama_model * m) {
++        auto cp = llama_context_default_params();
++        cp.n_ctx = 8192; cp.n_batch = 512; cp.n_ubatch = 512;
++        if (a.threads > 0) { cp.n_threads = a.threads; cp.n_threads_batch = a.threads; }
++        llama_context * c = llama_init_from_model(m, cp);
++        if (!c) die("could not make a context");
++        return c;
++    };
++    llama_context * cg = mk(G);
++    llama_context * cs = mk(S);
++    Runner rg(cg, llama_vocab_n_tokens(vg)), rs(cs, llama_vocab_n_tokens(vs));
++
++    FILE * out = fopen(a.out.c_str(), "w");
++    if (!out) die("cannot write --out");
++    int pi = 0;
++    for (const auto & pr : prompts) {
++        pi++;
++        auto toks = tokenize(vg, chat(G, pr), true);
++        const int P = (int) toks.size();
++        if (P + a.gen + 8 > 8192) continue;
++        // 1. the giant writes its answer
++        llama_duo_set_routed(0);
++        rg.reset();
++        std::vector<std::vector<float>> rows;
++        rg.feed(toks, 0, P, [&](int i) { return i == P - 1; }, &rows);
++        for (int g = 0; g < a.gen; g++) {
++            int t = argmax(rows.back());
++            if (llama_vocab_is_eog(vg, t)) break;
++            toks.push_back(t);
++            rows.clear();
++            int n = (int) toks.size();
++            rg.feed(toks, n - 1, n, [](int) { return true; }, &rows);
++        }
++        const int N = (int) toks.size();
++        const int ng = N - P;               // decisions at positions P-1 .. N-2 predict toks[P..N-1]
++        if (ng < 16) continue;
++        auto is_dec = [&](int i) { return i >= P - 1 && i <= N - 2; };
++        // 2. the small model reads it
++        std::vector<std::vector<float>> sr, gr;
++        rs.reset();
++        rs.feed(toks, 0, N - 1, is_dec, &sr);
++        // 3. the giant reads it normally (reference)
++        rg.reset();
++        rg.feed(toks, 0, N - 1, is_dec, &gr);
++        std::vector<int> s_top(ng), g_top(ng);
++        std::vector<double> s_ent(ng), g_ent(ng);
++        for (int j = 0; j < ng; j++) {
++            sr[j].resize(nv); gr[j].resize(nv);
++            logsoftmax(sr[j]); logsoftmax(gr[j]);
++            s_top[j] = argmax(sr[j]); g_top[j] = argmax(gr[j]);
++            s_ent[j] = entropy(sr[j]); g_ent[j] = entropy(gr[j]);
++        }
++        sr.clear();
++        std::vector<int> order(ng);
++        for (int j = 0; j < ng; j++) order[j] = j;
++        std::sort(order.begin(), order.end(), [&](int x, int y) { return s_ent[x] > s_ent[y]; });
++
++        fprintf(out, "{\"prompt\": %d, \"n_prompt\": %d, \"n_gen\": %d, \"small_top\": [", pi, P, ng);
++        for (int j = 0; j < ng; j++) fprintf(out, "%s%d", j ? "," : "", s_top[j]);
++        fprintf(out, "], \"giant_top\": [");
++        for (int j = 0; j < ng; j++) fprintf(out, "%s%d", j ? "," : "", g_top[j]);
++        fprintf(out, "], \"small_ent\": [");
++        for (int j = 0; j < ng; j++) fprintf(out, "%s%.4f", j ? "," : "", s_ent[j]);
++        fprintf(out, "], \"giant_ent\": [");
++        for (int j = 0; j < ng; j++) fprintf(out, "%s%.4f", j ? "," : "", g_ent[j]);
++        fprintf(out, "], \"runs\": [");
++
++        // 4. the giant reads it again: routed experts off (mode 1) or top-1 only (mode 2) on easy positions
++        // plus "lite everywhere": the same with no full positions at all (what the always-on part decides by itself)
++        bool first = true;
++        auto run = [&](int easy_mode, double q, bool lite_everywhere) {
++            int nh = std::max(1, (int) std::lround(q * ng));
++            std::vector<char> hard(ng, 0);
++            for (int k = 0; k < nh; k++) hard[order[k]] = 1;
++            rg.reset();
++            llama_duo_set_routed(0);
++            rg.feed(toks, 0, P - 1, [](int) { return false; }, nullptr);   // the prompt, read in full
++            std::vector<int> top_h; std::vector<double> kl_h;
++            int i = P - 1;
++            while (i <= N - 2) {
++                int j = i - (P - 1);
++                bool h = hard[j];
++                int e = i;
++                while (e <= N - 2 && hard[e - (P - 1)] == h) e++;
++                llama_duo_set_routed(h && !lite_everywhere ? 0 : easy_mode);
++                std::vector<std::vector<float>> r;
++                rg.feed(toks, i, e, [&](int) { return h; }, h ? &r : nullptr);
++                for (size_t k = 0; k < r.size(); k++) {
++                    r[k].resize(nv); logsoftmax(r[k]);
++                    int jj = j + (int) k;
++                    top_h.push_back(argmax(r[k]) == g_top[jj]);
++                    kl_h.push_back(kl(gr[jj], r[k]));
++                }
++                i = e;
++            }
++            llama_duo_set_routed(0);
++            int m = 0; double ks = 0;
++            for (size_t k = 0; k < top_h.size(); k++) { m += top_h[k]; ks += kl_h[k]; }
++            int sm = 0;
++            for (int k = 0; k < nh; k++) sm += s_top[order[k]] == g_top[order[k]];
++            fprintf(out, "%s{\"easy_mode\": %d, \"q\": %.3f, \"lite_everywhere\": %s, \"n_hard\": %d, \"hard_match\": %d, \"hard_kl\": %.5f, \"small_hard_match\": %d}",
++                    first ? "" : ",", easy_mode, q, lite_everywhere ? "true" : "false", (int) top_h.size(), m, ks, sm);
++            first = false;
++        };
++        for (double q : a.qs) {
++            run(1, q, false);
++            run(2, q, false);
++            run(1, q, true);
++        }
++        fprintf(out, "]}\n");
++        fflush(out);
++        fprintf(stderr, "prompt %d/%zu: %d prompt tokens, %d written\n", pi, prompts.size(), P, ng);
++    }
++    fclose(out);
++    llama_free(cg); llama_free(cs);
++    llama_model_free(G); llama_model_free(S);
++    return 0;
++}
