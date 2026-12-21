@@ -26,3 +26,22 @@ Runs with the engine stopped (it starts it again at the end), about 40-60 minute
 - KV memory by layer type at 8K to 128K
 
 Results go to `glimmer-baseline-results.md`.
+
+## Baseline results, Dec 21, 2026
+
+| Experiment | GPU | tok/s thinking | tok/s JSON | kept per check | idle gap | VRAM MiB (Radeon / 1080 Ti) | tool calls |
+|---|---|---|---|---|---|---|---|
+| both cards, DFlash-2 | 7800 XT + 1080 Ti | 45.2 | 49.7 | 3.76 | 0.65 ms (2.4%) | 13718 / 6436 | 8/8 |
+| both cards, no drafter | 7800 XT + 1080 Ti | 24.3 | 26.6 | - | 0.46 ms (1.0%) | 12326 / 5575 | 8/8 |
+| Radeon alone, DFlash-2 | 7800 XT | 32.2 | 32.2 | 3.79 | 0.62 ms (1.6%) | 16350 | 8/8 |
+| Radeon alone, no drafter | 7800 XT | 20.5 | 22.6 | - | 0.58 ms (1.0%) | 14174 | 7/8 |
+| Radeon alone, drafting 8 (H1) | 7800 XT | 13.8 | 15.2 | 5.2 | 0.68 ms (0.8%) | 16089 | 8/8 |
+| Radeon alone, drafter on CPU (H4) | 7800 XT | 12.8 | 12.3 | 3.69 | 0.58 ms (0.6%) | 14580 | 7/8 |
+
+The 5-step coding task failed in every setup, today's included, which points at the test rather than the model; it is being checked.
+
+- **H2 is ruled out:** the cards wait at most 2.4% of the time between steps.
+- **H3 is confirmed already done:** the sliding-window layers' KV stays at 51.8 MiB from 8K to 128K; only the 13 global layers grow (55 to 884 MiB).
+- **H4 is ruled out:** the drafter on the CPU is 2.5x slower than on the Radeon.
+- **H1:** drafting 8 keeps 5.2 tokens per check against 3.79, but each check of 9 positions costs so much more that writing is 2.3x slower.
+- **Where the time is:** with the drafter, a check of 5 positions takes about 83 ms on both cards, twice the 41 ms of one plain token, though it reads the same weights once. Making a check cost what one token costs would be worth up to about 1.9x, and more with 8 drafted. That is a kernel job, the next step.
