@@ -26,7 +26,8 @@ The giant's bytes per written token then drop several-fold: about 10-20% of toda
 
 - Handing uncertain tokens to a big model and catching it up in one batch: BiLD (2023), R-Stitch (2025). Both run the big model in full.
 - SlimWise (2026) does the reverse: all experts while reading the prompt, fewer while writing.
-- Building the giant's memory of the easy tokens *without* its routed experts, and deciding with them: not found as of Dec 21, 2026. That is the claim to test.
+- DraftExpert (2026) and CCAMoE (2026) draft with a cut-down giant (top-1 or cached experts only) and then check every token with all experts: exact output, 1.45x and up to 2.33x on an RTX 4090.
+- Never running the routed experts on the easy tokens at all, not even to check them, and accepting the small drift that brings: not found as of Dec 21, 2026. That is the claim to test, and the reason it could go past 2.3x.
 
 ## The tests
 
