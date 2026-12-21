@@ -1224,6 +1224,20 @@ def live_pids(name):
     return [l.split()[0] for l in out.splitlines() if l.split() and not l.split()[1].startswith("Z")]
 
 
+def restart_stopped_units():
+    """when a command ends, however it ends, start again the services it stopped for the test, so Hermes' engine and the
+    game watcher don't stay off (on Dec 19 one stayed down for two days after a test)"""
+    if not STOPPED_UNITS or not shutil.which("systemctl"):
+        return
+    order = [u for u in STOPPED_UNITS if u[1] not in WATCHERS] + [u for u in STOPPED_UNITS if u[1] in WATCHERS]
+    for scope, unit in order:
+        cmd = (["systemctl", "--user"] if scope == "user" else ["sudo", "-n", "systemctl"]) + ["start", unit]
+        rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        print(f"  {'Started' if rc == 0 else 'Could not start'} {unit} again" + ("" if rc == 0 else
+              f": run {' '.join(c for c in cmd if c != '-n')}"), flush=True)
+    STOPPED_UNITS.clear()
+
+
 def stop_services_of(name):
     """stop the systemd services that keep restarting a program, so it stays off for the benchmark"""
     pids = live_pids(name)
@@ -1423,7 +1437,7 @@ def cmd_all(args):
     for p in made:
         say(f"  Start script: {p}")
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say("\nDone. Send results.md back, or have Hermes read it.")
 
 
@@ -1867,7 +1881,7 @@ def cmd_turns(args):
     report.write_text("\n".join(L) + "\n")
     (work / "turns-results.json").write_text(json.dumps(results, indent=1))
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send turns-results.md back.")
 
 
@@ -2038,7 +2052,7 @@ def cmd_gaming(args):
     report = ROOT / "gaming-results.md"
     report.write_text("\n".join(L) + "\n")
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send gaming-results.md back.")
 
 
@@ -2307,7 +2321,7 @@ def cmd_glimmer(args):
     report = ROOT / "glimmer-results.md"
     report.write_text("\n".join(L) + "\n")
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send glimmer-results.md back.")
 
 
@@ -2568,7 +2582,7 @@ def cmd_glimmer_tune(args):
     report = ROOT / "glimmer-tune-results.md"
     report.write_text("\n".join(L) + "\n")
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send glimmer-tune-results.md back.")
 
 
@@ -2873,7 +2887,7 @@ def cmd_dflash(args):
     (work / "dflash-results.json").write_text(json.dumps(results, indent=1))
     (work / "dflash-probes.json").write_text(json.dumps(probes, indent=1))
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send dflash-results.md back.")
 
 
@@ -3017,7 +3031,7 @@ def cmd_profile(args):
     report = ROOT / "profile-results.md"
     report.write_text("\n".join(L) + "\n")
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send profile-results.md back.")
 
 
@@ -3403,7 +3417,7 @@ def cmd_speed(args):
     report.write_text("\n".join(L) + "\n")
     (work / "speed-results.json").write_text(json.dumps({"probes": probes, "timelines": timelines, "results": results}, indent=1))
     for scope, unit in STOPPED_UNITS:
-        say(f"  Stopped for the test: {unit}. Start it again with: " + ("systemctl --user" if scope == "user" else "sudo systemctl") + f" start {unit}")
+        say(f"  Stopped for the test: {unit}. It starts again when this command ends.")
     say(f"\n  Report: {report}\nDone. Send speed-results.md back.")
 
 
@@ -4347,6 +4361,8 @@ def cmd_rebuild(args):
 
 
 def main():
+    import atexit
+    atexit.register(restart_stopped_units)
     dropped = [k for k in VK_ONLY_VARS if k in os.environ]
     for k in dropped:
         os.environ.pop(k)
