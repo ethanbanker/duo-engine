@@ -5112,6 +5112,41 @@ def moe_vk_perf(txt, radeon_layers, exp_per_layer):
             "kernels": round(sum(r["calls"] for r in out.values()))}
 
 
+def cuda_graphs_in_build(work, bld, jobs, env):
+    """whether the built engine has patch 0013: in the source, and in the CUDA library itself (rebuilt once if not)"""
+    src = work / "llama.cpp" / "ggml" / "src" / "ggml-cuda" / "ggml-cuda.cu"
+    if not src.is_file() or "DUO_CUDA_GRAPHS_OLD" not in src.read_text(errors="replace"):
+        return "missing from the source: the patch did not apply"
+    def in_binary():
+        for f in list(bld.rglob("libggml-cuda*.so*")) + [bld / "bin" / "llama-server"]:
+            try:
+                if f.is_file() and b"duo cuda graphs" in f.read_bytes():
+                    return True
+            except OSError:
+                pass
+        return False
+    if in_binary():
+        return "in the build"
+    say("  patch 0013 is in the source but not in the built engine: rebuilding the CUDA part")
+    benv = dict(env)
+    nvcc = find_nvcc()
+    if nvcc:
+        benv["PATH"] = str(Path(nvcc[0]).parent) + os.pathsep + benv.get("PATH", "")
+    log = work / "logs" / "build-patches.log"
+    run(["cmake", "--build", bld, "-j", str(jobs), "--target", "llama-server"], env=benv, log=log)
+    return "in the build (rebuilt now)" if in_binary() else f"still not in the built engine, see {log}"
+
+
+def duo_graph_counts(txt):
+    """patch 0013's own count: steps that ran as a CUDA graph out of all the 1080 Ti's steps"""
+    rows = re.findall(r"duo cuda graphs: (\d+) of (\d+) steps ran as a graph \((\d+) captured anew\), (\d+) with graphs off, "
+                      r"(\d+) not compatible, (\d+) warming up", txt)
+    if not rows:
+        return None
+    tot = [sum(int(r[i]) for r in rows) for i in range(6)]
+    return {"graph": tot[0], "total": tot[1], "captured": tot[2], "off": tot[3], "incompatible": tot[4], "warming": tot[5]}
+
+
 def cmd_moe_time(args):
     """where one written token's time goes for a 30-35B mixture-of-experts model on both cards, against what each card
     must read for it at its memory speed. Read-only: stops the engine while it runs and starts it again after"""
@@ -5128,6 +5163,8 @@ def cmd_moe_time(args):
     main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
     if cfg.get("cuda") and main_nv:
         env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    graphs_build = cuda_graphs_in_build(work, bld, args.jobs, env) if cfg.get("cuda") else "no CUDA build"
+    say(f"  patch 0013 (CUDA graphs on the 1080 Ti): {graphs_build}")
     stop_ollama()  # the engine and its watchers start again when this ends, however it ends
     amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
     nv = nv_cuda or nv_vk
@@ -5250,8 +5287,15 @@ def cmd_moe_time(args):
               f"| llama.cpp's own | {sp(t) or '-'} | {tm.get(nv['id'], '-')} |",
               f"| CUDA graphs on | {gt or ('failed: ' + ' '.join(str(g.get('error', '')).split())[-120:])} | {tg.get(nv['id'], '-')} |",
               f"| llama.cpp's own, again | {sp(t2) or '-'} | {t2g.get(nv['id'], '-')} |", ""]
+        cnt = duo_graph_counts(g["txt"]) if g["ok"] else None
+        ab["counts"], ab["build"] = cnt, graphs_build
+        L.append(f"Patch 0013 {graphs_build}.")
+        if cnt:
+            L.append(f"With graphs on, {cnt['graph']} of the 1080 Ti's {cnt['total']} steps ran as a graph ({cnt['captured']} "
+                     f"captured anew), {cnt['incompatible']} weren't compatible with one, {cnt['warming']} were warming up, "
+                     f"{cnt['off']} had graphs off.")
         if not gon and g["ok"]:
-            L.append("The engine log doesn't show graphs turned on: is the build up to date (./install.sh rebuild)?")
+            L.append("The engine log doesn't show graphs turned on, so this run says nothing about them yet.")
         elif win:
             L.append(f"**CUDA graphs win: {round(ref, 1)} -> {gt} tok/s.** The two runs of llama.cpp's own differed by {noise} tok/s. "
                      "Nothing else was changed: start-glimmer.sh and start-engine.sh are as they were.")

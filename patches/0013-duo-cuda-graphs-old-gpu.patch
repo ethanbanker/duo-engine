@@ -1,21 +1,81 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e57a2c3ee..23d42760e 100644
+index e57a2c3ee..354f0bd9d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2900,7 +2900,15 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+@@ -2460,6 +2460,41 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
+ }
+ 
+ #ifdef USE_CUDA_GRAPH
++// duo-engine: CUDA graphs on cards older than Volta (patch 0013), and a count of how often a step really ran as a graph
++static bool duo_cuda_graphs_old() {
++    static const bool on = [] {
++        const char * e = getenv("DUO_CUDA_GRAPHS_OLD");
++        const bool v = e != nullptr && atoi(e) != 0;
++        if (v) {
++            GGML_LOG_INFO("duo cuda graphs: on for an older card (DUO_CUDA_GRAPHS_OLD)\n");
++        }
++        return v;
++    }();
++    return on;
++}
++
++struct duo_graph_count {
++    int total = 0, graph = 0, captured = 0, off = 0, incompatible = 0, warming = 0;
++};
++
++static void duo_graph_note(int kind) {  // 0 graph, 1 captured, 2 off, 3 incompatible, 4 warming up
++    if (!duo_cuda_graphs_old()) {
++        return;
++    }
++    static duo_graph_count c;
++    c.total++;
++    if (kind == 0) c.graph++;
++    if (kind == 1) { c.graph++; c.captured++; }
++    if (kind == 2) c.off++;
++    if (kind == 3) c.incompatible++;
++    if (kind == 4) c.warming++;
++    if (c.total >= 256) {
++        GGML_LOG_INFO("duo cuda graphs: %d of %d steps ran as a graph (%d captured anew), %d with graphs off, %d not compatible, %d warming up\n",
++                      c.graph, c.total, c.captured, c.off, c.incompatible, c.warming);
++        c = duo_graph_count();
++    }
++}
++
+ static bool ggml_cuda_graph_debug_enabled() {
+     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
+     return enabled;
+@@ -2900,7 +2935,9 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (graph->instances.empty()) {
 -        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
 +        // duo-engine: DUO_CUDA_GRAPHS_OLD=1 keeps CUDA graphs on a card older than Volta (the 1080 Ti). Without them every
 +        // kernel of a written token is launched on its own, hundreds per token
-+        static const bool duo_old = getenv("DUO_CUDA_GRAPHS_OLD") != nullptr && atoi(getenv("DUO_CUDA_GRAPHS_OLD")) != 0;
-+        static bool duo_said = false;
-+        if (duo_old && ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && !duo_said) {
-+            duo_said = true;
-+            GGML_LOG_INFO("duo cuda graphs: on for an older card (DUO_CUDA_GRAPHS_OLD)\n");
-+        }
-+        if (!duo_old && ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        if (!duo_cuda_graphs_old() && ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
              if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                  GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
              }
+@@ -2927,10 +2964,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ 
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
++    int duo_kind = 2;
+     if (graph->is_enabled()) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
++        duo_kind = graph_compatible ? 4 : 3;
+         if (graph_compatible) {
+             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+ 
+@@ -2960,6 +2999,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+             }
+         }
+     }
++    if (use_cuda_graph) {
++        duo_kind = cuda_graph_update_required ? 1 : 0;
++    }
++    duo_graph_note(duo_kind);
+ #endif // USE_CUDA_GRAPH
+ 
+     if (use_cuda_graph && cuda_graph_update_required) {
