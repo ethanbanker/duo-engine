@@ -92,11 +92,18 @@ Point your agent at `http://<desktop-ip>:8080/v1`.
 
 ### Run Glimmer 1.5 instead of Qwen4
 
+The full Glimmer setup used on the test desktop, in order. Each step measures on your cards and only keeps what wins:
+
 ```bash
-./install.sh glimmer-tune      # tunes Glimmer on your cards, writes start-glimmer.sh
+./install.sh glimmer-tune      # drafting depth, prompt batch, context; writes start-glimmer.sh
+./install.sh glimmer-split     # how many layers go on the Radeon (73% on a 7800 XT + 1080 Ti)
+./install.sh kernel-bench      # the 1080 Ti's q4_K kernels
+./install.sh prompt-tune       # prompt pieces so both cards read at once
+./install.sh checkpoints 2048  # restart points, so new agent jobs reuse their prompt
 ./install.sh use-glimmer       # makes start-engine.sh (and the systemd service) run it
-./install.sh use-qwen          # goes back
 ```
+
+`./install.sh use-qwen` goes back, if the Qwen model is still on disk.
 
 ### The tuners
 
