@@ -1,0 +1,64 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 23b38e494..51d524ef5 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1992,6 +1992,59 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         pimpl->dev_layer[il] = get_layer_buft_list(il);
+     }
+ 
++    // duo-engine: DUO_LAYER_DEVICES="CUDA0:20,21,22,24-26;Vulkan0:3" puts whole layers (weights, KV cache and recurrent
++    // state) on a named device, after the splits. -ot still moves single tensors of those layers elsewhere.
++    if (const char * env = getenv("DUO_LAYER_DEVICES")) {
++        std::string spec(env);
++        size_t pos = 0;
++        while (pos < spec.size()) {
++            size_t end = spec.find(';', pos);
++            if (end == std::string::npos) {
++                end = spec.size();
++            }
++            const std::string item = spec.substr(pos, end - pos);
++            pos = end + 1;
++            const size_t colon = item.find(':');
++            if (colon == std::string::npos) {
++                continue;
++            }
++            const std::string name = item.substr(0, colon);
++            ggml_backend_dev_t dev = nullptr;
++            for (const auto & d : devices) {
++                if (name == ggml_backend_dev_name(d.dev)) {
++                    dev = d.dev;
++                }
++            }
++            if (dev == nullptr) {
++                // a model loaded on fewer devices (a drafter on one card) keeps its own placement
++                LLAMA_LOG_WARN("load_tensors: DUO_LAYER_DEVICES: this model has no device named %s, its layers stay where they are\n", name.c_str());
++                continue;
++            }
++            std::string list = item.substr(colon + 1);
++            size_t p2 = 0;
++            while (p2 < list.size()) {
++                size_t e2 = list.find(',', p2);
++                if (e2 == std::string::npos) {
++                    e2 = list.size();
++                }
++                const std::string range = list.substr(p2, e2 - p2);
++                p2 = e2 + 1;
++                if (range.empty()) {
++                    continue;
++                }
++                const size_t dash = range.find('-');
++                const int a = std::stoi(range.substr(0, dash));
++                const int b = dash == std::string::npos ? a : std::stoi(range.substr(dash + 1));
++                for (int il = a; il <= b; ++il) {
++                    if (il >= 0 && il < n_layer_all) {
++                        pimpl->dev_layer[il] = { dev, &pimpl->gpu_buft_list.at(dev) };
++                        LLAMA_LOG_INFO("load_tensors: layer %3d assigned to device %s (DUO_LAYER_DEVICES)\n", il, name.c_str());
++                    }
++                }
++            }
++        }
++    }
++
+     // assign the output layer
+     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+ 

@@ -1,0 +1,18 @@
+[Unit]
+Description=Duo engine: the local model on the 7800 XT + 1080 Ti for Hermes (port 8080, start-engine.sh)
+Conflicts=duo-gaming.service
+After=network-online.target
+
+[Service]
+# Context and placement come from start-engine.sh (./install.sh turns). Thinking on, capped at 1024 tokens: see docs/HERMES-SETUP.md
+# Keeps the Radeon's clocks up between hand-offs: the best switch in ./install.sh speed (Dec 19, 2026)
+Environment=GGML_VK_KEEPALIVE=1
+# --metrics lets the dashboard show live reading and writing speeds
+ExecStart=%h/duo-engine/start-engine.sh --reasoning-budget 1024 --metrics
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

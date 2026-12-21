@@ -1,0 +1,13 @@
+[Unit]
+Description=Duo engine, gaming mode: Qwen3.5-9B on the 1080 Ti alone, same port 8080, Radeon free for games
+Conflicts=duo-engine.service
+After=network-online.target
+
+[Service]
+# ./install.sh turns gives this script the same context as start-engine.sh, so Hermes needs no change
+# start-gaming-small.sh comes from ./install.sh gaming; use start-gaming.sh for the 35B instead
+ExecStart=%h/duo-engine/start-gaming-small.sh --reasoning-budget 512 --metrics
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30

@@ -1,0 +1,20 @@
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index b1f136cfb..7031d996e 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -615,9 +615,13 @@ static bool rms_norm_f32_dispatch(
+         } else if (n4 <= 512) {
+             RMS_NORM_LAUNCH(512,  1, true);
+         } else if (n4 <= 1024) {
+-            RMS_NORM_LAUNCH(1024, 1, true);
++            // duo engine: 512 threads with 2 values each. The q8_1 output needs more registers than a 1024-thread block
++            // can have on Pascal (64 per thread), where the launch fails with "too many resources requested"
++            RMS_NORM_LAUNCH(512,  2, true);
++        } else if (n4 <= 2048) {
++            RMS_NORM_LAUNCH(512,  4, true);
+         } else {
+-            RMS_NORM_LAUNCH(1024, 4, true);
++            RMS_NORM_LAUNCH(512,  8, true);
+         }
+         return true;
+     } else if (vec) {

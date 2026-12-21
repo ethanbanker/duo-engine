@@ -1,0 +1,9 @@
+work/
+results.md
+results.json
+start-normal.sh
+start-gaming.sh
+hermes-llm.sh
+hermes-config.yaml
+server.log
+*.log

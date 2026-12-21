@@ -1,0 +1,15 @@
+# Example only. tune.py writes hermes-config.yaml with your desktop's address and the context it settled on.
+# Merge these keys into Hermes's config.yaml on the micro PC (keep your other settings).
+model:
+  provider: "custom"
+  base_url: "http://<desktop-ip>:8080/v1"
+  default: "qwen4-35b-a3b"
+  context_length: 131072      # 98304 if the tune falls back to 96K
+
+compression:
+  enabled: true
+  threshold: 0.85      # compress at 85% of the window, about 111K
+  target_ratio: 0.35   # keep more recent chat after each compression
+
+# No auxiliary.compression entry: summaries run on this same model.
+# Turn off toolsets you don't use with `hermes tools`: every tool definition is resent on each turn.

@@ -1,0 +1,200 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 019f4141c..93a35aac7 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -20,6 +20,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <chrono>
++#include <string>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -1283,8 +1285,32 @@ struct ggml_backend_sched {
+     int n_prefetched;
+     int prefetch_split;     // the split that reads the prefetched inputs
+     int prefetch_backend_id; // the backend that copies them
++
++    // duo engine: GPU to GPU hand-offs through one pinned host buffer per split input (DUO_FAST_HANDOFF=1)
++    std::unordered_map<const struct ggml_tensor *, ggml_backend_buffer_t> * duo_bounce;
++    // duo engine: where the time of small graphs (writing steps) goes (DUO_SPLIT_TIMING=N prints every N graphs)
++    double duo_t_compute[GGML_SCHED_MAX_BACKENDS];
++    int    duo_n_compute[GGML_SCHED_MAX_BACKENDS];
++    double duo_t_handoff;
++    int    duo_n_handoff;
++    double duo_t_graph;
++    int    duo_n_graphs;
+ };
+ 
++static bool duo_fast_handoff_enabled(void) {
++    static const int on = [] { const char * e = getenv("DUO_FAST_HANDOFF"); return e && atoi(e) > 0 ? 1 : 0; }();
++    return on != 0;
++}
++
++static int duo_split_timing_every(void) {
++    static const int n = [] { const char * e = getenv("DUO_SPLIT_TIMING"); return e ? std::max(1, atoi(e)) : 0; }();
++    return n;
++}
++
++static double duo_now_ms(void) {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+ #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
+ #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
+@@ -2298,6 +2324,50 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         return false;
+     }
+ 
++    // duo engine: a GPU to GPU copy between two backends goes through a pinned host buffer of the source device.
++    // The read is queued behind the source's work, so one wait covers both; the write is queued in front of the
++    // destination's work, so it needs no wait at all. Without this: wait, a blocking read with its own wait, a blocking write.
++    if (duo_fast_handoff_enabled() && input_backend != split_backend &&
++            sched->events[split_backend_id][sched->cur_copy] == NULL &&
++            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
++            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU &&
++            input_backend->iface.get_tensor_async != NULL && split_backend->iface.set_tensor_async != NULL &&
++            !ggml_backend_buffer_is_host(input_buf) && input_cpy->buffer && !ggml_backend_buffer_is_host(input_cpy->buffer) &&
++            ggml_is_contiguous(input) && ggml_nbytes(input) > 0) {
++        const size_t nbytes = ggml_nbytes(input);
++        if (sched->duo_bounce == NULL) {
++            sched->duo_bounce = new std::unordered_map<const struct ggml_tensor *, ggml_backend_buffer_t>();
++        }
++        ggml_backend_buffer_t & bb = (*sched->duo_bounce)[input_cpy];
++        if (bb == NULL || ggml_backend_buffer_get_size(bb) < nbytes) {
++            if (bb != NULL) {
++                ggml_backend_synchronize(split_backend); // the old buffer may still be read by a queued write
++                ggml_backend_buffer_free(bb);
++                bb = NULL;
++            }
++            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(input_backend));
++            if (hbt == NULL) {
++                hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(split_backend));
++            }
++            if (hbt != NULL) {
++                bb = ggml_backend_buft_alloc_buffer(hbt, nbytes);
++            }
++        }
++        void * host = bb ? ggml_backend_buffer_get_base(bb) : NULL;
++        if (host != NULL) {
++            static bool duo_logged = false;
++            if (!duo_logged) {
++                duo_logged = true;
++                GGML_LOG_INFO("%s: duo fast hand-off: %s -> %s through pinned host memory\n", __func__,
++                              ggml_backend_name(input_backend), ggml_backend_name(split_backend));
++            }
++            ggml_backend_tensor_get_async(input_backend, input, host, 0, nbytes);
++            ggml_backend_synchronize(input_backend);
++            ggml_backend_tensor_set_async(split_backend, input_cpy, host, 0, nbytes);
++            return false;
++        }
++    }
++
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+@@ -2379,10 +2449,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+     int prev_backend_id = -1;
+ 
++    const int duo_every = duo_split_timing_every();
++    // only small graphs (writing steps, with small hand-offs) are timed, and only when they cross between backends
++    bool duo_time = false;
++    if (duo_every > 0 && sched->n_splits > 1) {
++        size_t in_bytes = 0;
++        for (int i = 0; i < sched->n_splits; i++) {
++            for (int j = 0; j < splits[i].n_inputs; j++) {
++                if (!ggml_backend_sched_is_host_weight(splits[i].inputs[j].tensor)) {
++                    in_bytes += ggml_nbytes(splits[i].inputs[j].tensor);
++                }
++            }
++        }
++        duo_time = in_bytes < (size_t) 8*1024*1024;
++    }
++    const double duo_g0 = duo_time ? duo_now_ms() : 0.0;
++
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const double duo_c0 = duo_time ? duo_now_ms() : 0.0;
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -2418,10 +2505,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+ 
+         if (!sched->callback_eval) {
++            double duo_t0 = 0.0;
++            if (duo_time) {
++                duo_t0 = duo_now_ms();
++                sched->duo_t_handoff += duo_t0 - duo_c0;
++                sched->duo_n_handoff += split->n_inputs > 0 ? 1 : 0;
++            }
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            if (duo_time) {
++                ggml_backend_synchronize(split_backend); // to time each backend's own work
++                sched->duo_t_compute[split_backend_id] += duo_now_ms() - duo_t0;
++                sched->duo_n_compute[split_backend_id] += 1;
++            }
+         } else {
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+@@ -2464,6 +2562,37 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (duo_time) {
++        for (int b = 0; b < sched->n_backends; b++) {
++            ggml_backend_synchronize(sched->backends[b]);
++        }
++        sched->duo_t_graph += duo_now_ms() - duo_g0;
++        if (++sched->duo_n_graphs >= duo_every) {
++            const double n = sched->duo_n_graphs;
++            std::string line;
++            double busy = 0.0;
++            for (int b = 0; b < sched->n_backends; b++) {
++                if (sched->duo_n_compute[b] == 0) {
++                    continue;
++                }
++                char buf[160];
++                snprintf(buf, sizeof(buf), " %s %.2f ms (%.1f parts),", ggml_backend_name(sched->backends[b]),
++                         sched->duo_t_compute[b]/n, sched->duo_n_compute[b]/n);
++                line += buf;
++                busy += sched->duo_t_compute[b];
++                sched->duo_t_compute[b] = 0.0;
++                sched->duo_n_compute[b] = 0;
++            }
++            GGML_LOG_INFO("duo split timing: %d small graphs, per graph:%s hand-offs %.2f ms (%.1f), other %.2f ms, total %.2f ms\n",
++                          sched->duo_n_graphs, line.c_str(), sched->duo_t_handoff/n, sched->duo_n_handoff/n,
++                          (sched->duo_t_graph - busy - sched->duo_t_handoff)/n, sched->duo_t_graph/n);
++            sched->duo_t_handoff = 0.0;
++            sched->duo_n_handoff = 0;
++            sched->duo_t_graph   = 0.0;
++            sched->duo_n_graphs  = 0;
++        }
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2604,6 +2733,14 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+     }
++    if (sched->duo_bounce != NULL) {
++        for (auto & it : *sched->duo_bounce) {
++            if (it.second != NULL) {
++                ggml_backend_buffer_free(it.second);
++            }
++        }
++        delete sched->duo_bounce;
++    }
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);

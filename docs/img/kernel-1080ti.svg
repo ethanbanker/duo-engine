@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="258" viewBox="0 0 820 258" role="img" aria-label="GTX 1080 Ti: q4_K weight reads">
+<style>
+.bg{fill:#ffffff}.t{fill:#191919;font:600 15px system-ui,-apple-system,'Segoe UI',sans-serif}
+.s{fill:#666666;font:12px system-ui,-apple-system,'Segoe UI',sans-serif}.l{fill:#191919;font:13px system-ui,-apple-system,'Segoe UI',sans-serif}
+.v{fill:#191919;font:600 13px system-ui,-apple-system,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums}
+.ax{stroke:#d0d0d0;stroke-width:1}.ref{stroke:#666666;stroke-width:1.5;stroke-dasharray:6 4}
+.c1{fill:#257de0}.c2{fill:#f47230}
+@media (prefers-color-scheme: dark){.bg{fill:#191919}.t,.l,.v{fill:#efefef}.s{fill:#9c9c9c}.ax{stroke:#3a3a3a}.ref{stroke:#9c9c9c}.c1{fill:#338ced}.c2{fill:#e76624}}
+</style>
+<rect class="bg" width="820" height="258" rx="10"/>
+<text class="t" x="20" y="30">GTX 1080 Ti: q4_K weight reads</text>
+<text class="s" x="20" y="50">GB/s while multiplying a 4096 x 14336 q4_K matrix (higher is better). The card's memory speed is 484 GB/s.</text>
+<path class="c1" d="M20.0,60.0 h8.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-8.0 z"/>
+<text class="l" x="38" y="70.5">llama.cpp's kernel</text>
+<path class="c2" d="M185.0,60.0 h8.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-8.0 z"/>
+<text class="l" x="203.0" y="70.5">Duo engine's kernel</text>
+<line class="ax" x1="200" y1="80" x2="200" y2="192"/>
+<text class="l" x="188" y="110" text-anchor="end">1 token</text>
+<path class="c1" d="M200.0,86.0 h247.8 a4,4 0 0 1 4,4 v12.0 a4,4 0 0 1 -4,4 h-247.8 z"/>
+<text class="v" x="459.75" y="100.5">247</text>
+<path class="c2" d="M200.0,108.0 h308.9 a4,4 0 0 1 4,4 v12.0 a4,4 0 0 1 -4,4 h-308.9 z"/>
+<text class="v" x="520.9038461538462" y="122.5">307</text>
+<text class="l" x="188" y="170" text-anchor="end">5 tokens (drafted check)</text>
+<path class="c1" d="M200.0,146.0 h164.2 a4,4 0 0 1 4,4 v12.0 a4,4 0 0 1 -4,4 h-164.2 z"/>
+<text class="v" x="376.1730769230769" y="160.5">165</text>
+<path class="c2" d="M200.0,168.0 h217.2 a4,4 0 0 1 4,4 v12.0 a4,4 0 0 1 -4,4 h-217.2 z"/>
+<text class="v" x="429.1730769230769" y="182.5">217</text>
+<line class="ref" x1="693.3" y1="76" x2="693.3" y2="196"/>
+<text class="s" x="687.3" y="72" text-anchor="end">memory speed, 484 GB/s</text>
+<text class="s" x="20" y="244">llama.cpp's figures are 51% and 34% of the card's memory speed, measured at full clock with the same test.</text>
+</svg>

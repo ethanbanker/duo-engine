@@ -1,0 +1,13 @@
+[Unit]
+Description=Duo engine side model on the Quadro P620 (port 8081): Hermes chat titles
+After=network-online.target
+
+[Service]
+ExecStart=%h/duo-engine/start-side.sh
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

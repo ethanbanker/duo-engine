@@ -1,0 +1,485 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index ff0dbaa28..20d0cb66c 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -767,9 +767,21 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+     return 1;
+ }
+ 
++// duo engine: block shapes to try for q4_K on Pascal (DUO_MMVQ_Q4K_1 for one token, DUO_MMVQ_Q4K_N for 2 to 8).
++// Config c > 0 uses duo_mmvq_nwarps(c) warps per block and duo_mmvq_rpb(c) rows per block; 0 keeps llama.cpp's table.
++#define DUO_MMVQ_NCFG 8
++static constexpr __host__ __device__ int duo_mmvq_nwarps(int c) {
++    constexpr int w[DUO_MMVQ_NCFG + 1] = {0, 1, 2, 4, 8, 1, 2, 4, 2};
++    return w[c];
++}
++static constexpr __host__ __device__ int duo_mmvq_rpb(int c) {
++    constexpr int r[DUO_MMVQ_NCFG + 1] = {0, 1, 1, 1, 1, 2, 2, 2, 4};
++    return r[c];
++}
++
+ // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
+-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
++template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int duo_cfg = 0>
++__launch_bounds__((duo_cfg ? duo_mmvq_nwarps(duo_cfg) : calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters))*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
+         const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+@@ -786,8 +798,8 @@ static __global__ void mul_mat_vec_q(
+     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+     constexpr int vdr = get_vdr_mmvq(type);
+     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
++    constexpr int nwarps = duo_cfg ? duo_mmvq_nwarps(duo_cfg) : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
++    constexpr int rows_per_cuda_block = duo_cfg ? duo_mmvq_rpb(duo_cfg) : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+ 
+     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+@@ -1268,7 +1280,7 @@ static std::pair<dim3, dim3> calc_launch_params(
+     return {block_nums, block_dims};
+ }
+ 
+-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
++template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int duo_cfg = 0>
+ static void mul_mat_vec_q_switch_fusion(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
+         const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+@@ -1283,7 +1295,7 @@ static void mul_mat_vec_q_switch_fusion(
+     if constexpr (c_ncols_dst == 1) {
+         if (has_fusion) {
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+-            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
++            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, duo_cfg>, launch_params,
+                  vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+@@ -1294,7 +1306,7 @@ static void mul_mat_vec_q_switch_fusion(
+     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
++    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, duo_cfg>, launch_params,
+         vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+@@ -1346,6 +1358,361 @@ static void mul_mat_vec_q_moe_launch(
+     }
+ }
+ 
++// duo engine: the block shape chosen in the environment, read once: DUO_MMVQ_Q4K_1 (one token), DUO_MMVQ_Q4K_N (2 to 8).
++// 1 to 8 are block shapes for llama.cpp's kernel, 9 to 13 the duo vector kernel below (see duo_mmvq_q4k_vec_pick).
++static int duo_mmvq_cfg(bool one) {
++    static const int c1 = [] { const char * e = getenv("DUO_MMVQ_Q4K_1"); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 7 ? v : 0; }();
++    static const int cn = [] { const char * e = getenv("DUO_MMVQ_Q4K_N"); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 7 ? v : 0; }();
++    return one ? c1 : cn;
++}
++
++// duo engine: a q4_K mat-vec for Pascal that reads each block's quants 16 bytes at a time.
++// llama.cpp's kernel has each thread read two 4-byte words 16 bytes apart; here 8 lanes read one 144-byte q4_K block's
++// 128 bytes of quants as one 16-byte load each, so a warp reads 4 blocks in 4 coalesced 128-byte rows. Lane l of the 8 takes
++// bytes 16l..16l+15: their low nibbles are 16 weights of sub-block 2(l/2) and their high nibbles the same 16 positions of
++// sub-block 2(l/2)+1. Each warp owns rows_per_warp whole rows and sums its lanes with a shuffle, so there is no shared
++// memory and no __syncthreads. A row's sum is d_y * (d * sc * sum(q * y) - dmin * m * sum(y)) per sub-block, as in q4_K.
++// With smem_y the block first copies the token's q8_1 values into shared memory, so its 4 warps read them from there
++// instead of each fetching them from L2 for every row; with 2 or 4 rows a warp that copy is shared by 8 or 16 rows.
++#define DUO_VEC_WARPS 4
++template <int ncols_dst, int rows_per_warp, bool use_gate, bool smem_y = false>
++__launch_bounds__(DUO_VEC_WARPS*WARP_SIZE, 1)
++static __global__ void duo_mmvq_q4k_vec(
++        const block_q4_K * __restrict__ x, const block_q4_K * __restrict__ xg, const block_q8_1 * __restrict__ y_g,
++        float * __restrict__ dst, const int blocks_per_row, const int nrows, const int stride_row_x,
++        const int stride_col_y_g, const int stride_col_dst, const ggml_glu_op glu_op, const float glu_limit) {
++    const int lane = threadIdx.x;
++    const int row0 = (blockIdx.x*DUO_VEC_WARPS + threadIdx.y) * rows_per_warp;
++    const block_q8_1 * y = y_g;
++    int stride_col_y = stride_col_y_g;
++    if constexpr (smem_y) {
++        extern __shared__ int duo_y_smem[];
++        const int nblk = blocks_per_row * (QK_K/QK8_1);           // q8_1 blocks of one token
++        const int nint = nblk * (int) (sizeof(block_q8_1) / sizeof(int));
++        for (int j = 0; j < ncols_dst; ++j) {
++            const int * src = (const int *) (y_g + j*stride_col_y_g);
++            for (int i = threadIdx.y*WARP_SIZE + lane; i < nint; i += DUO_VEC_WARPS*WARP_SIZE) {
++                duo_y_smem[j*nint + i] = src[i];
++            }
++        }
++        __syncthreads();
++        y = (const block_q8_1 *) duo_y_smem;
++        stride_col_y = nblk;
++    }
++    if (row0 >= nrows) {
++        return;
++    }
++    const int sub = lane & 7;          // which 16 of the block's 128 quant bytes
++    const int c   = sub >> 1;          // the 32-byte chunk: sub-blocks 2c and 2c+1
++    const int i0  = (sub & 1) * 16;    // the 16 positions inside both sub-blocks
++    const int ja  = 2*c;
++    const int jb  = 2*c + 1;
++
++    float acc [ncols_dst][rows_per_warp] = {{0.0f}};
++    float accg[ncols_dst][rows_per_warp] = {{0.0f}};
++
++    for (int kb = lane >> 3; kb < blocks_per_row; kb += WARP_SIZE/8) {
++        int   ya[ncols_dst][4], yb[ncols_dst][4], sa[ncols_dst], sb[ncols_dst];
++        float dya[ncols_dst], dyb[ncols_dst];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const block_q8_1 * ba = y + j*stride_col_y + kb*(QK_K/QK8_1) + ja;
++            const block_q8_1 * bb = ba + 1;
++            const int * qa = (const int *) (ba->qs + i0);
++            const int * qb = (const int *) (bb->qs + i0);
++            sa[j] = 0;
++            sb[j] = 0;
++#pragma unroll
++            for (int t = 0; t < 4; ++t) {
++                ya[j][t] = qa[t];
++                yb[j][t] = qb[t];
++                sa[j] = ggml_cuda_dp4a(0x01010101, ya[j][t], sa[j]);
++                sb[j] = ggml_cuda_dp4a(0x01010101, yb[j][t], sb[j]);
++            }
++            dya[j] = __low2float(ba->ds);
++            dyb[j] = __low2float(bb->ds);
++        }
++#pragma unroll
++        for (int g = 0; g < (use_gate ? 2 : 1); ++g) {
++            const block_q4_K * xs = g ? xg : x;
++#pragma unroll
++            for (int r = 0; r < rows_per_warp; ++r) {
++                if (rows_per_warp > 1 && row0 + r >= nrows) {
++                    break;
++                }
++                const block_q4_K * bx = xs + (int64_t)(row0 + r)*stride_row_x + kb;
++                const uint4  q  = *((const uint4 *) bx->qs + sub);
++                const float2 dm = __half22float2(bx->dm);
++                const uint8_t * s = bx->scales;
++                int sca, ma, scb, mb;
++                if (c < 2) {
++                    sca = s[ja] & 63;  ma = s[ja + 4] & 63;
++                    scb = s[jb] & 63;  mb = s[jb + 4] & 63;
++                } else {
++                    sca = (s[ja + 4] & 0xF) | ((s[ja - 4] >> 6) << 4);  ma = (s[ja + 4] >> 4) | ((s[ja] >> 6) << 4);
++                    scb = (s[jb + 4] & 0xF) | ((s[jb - 4] >> 6) << 4);  mb = (s[jb + 4] >> 4) | ((s[jb] >> 6) << 4);
++                }
++                const int qv[4] = {(int) q.x, (int) q.y, (int) q.z, (int) q.w};
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    int da = 0, db = 0;
++#pragma unroll
++                    for (int t = 0; t < 4; ++t) {
++                        da = ggml_cuda_dp4a( qv[t]       & 0x0F0F0F0F, ya[j][t], da);
++                        db = ggml_cuda_dp4a((qv[t] >> 4) & 0x0F0F0F0F, yb[j][t], db);
++                    }
++                    const float v = dya[j] * (dm.x * sca * da - dm.y * ma * sa[j]) + dyb[j] * (dm.x * scb * db - dm.y * mb * sb[j]);
++                    if (g) {
++                        accg[j][r] += v;
++                    } else {
++                        acc[j][r] += v;
++                    }
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++        for (int r = 0; r < rows_per_warp; ++r) {
++            float v = warp_reduce_sum<WARP_SIZE>(acc[j][r]);
++            if constexpr (use_gate) {
++                const float gv = warp_reduce_sum<WARP_SIZE>(accg[j][r]);
++                v = ggml_cuda_op_glu_single(glu_op, gv, v, glu_limit);
++            }
++            if (lane == 0 && row0 + r < nrows) {
++                dst[j*stride_col_dst + row0 + r] = v;
++            }
++        }
++    }
++    GGML_UNUSED(glu_limit);
++}
++
++// duo engine: the q4_K mat-vec for 2 to 8 tokens at once (the big model checking drafted tokens), for Pascal.
++// The vector kernel above slows down fast with more tokens: for every row it reloads the tokens' q8_1 values and reads the
++// block's scales one byte at a time, so a 1080 Ti spends its time on loads and unpacking, not on reading the weights.
++// Here each lane loads its part of every token once per block column (kb) and keeps it in registers for rows_per_warp
++// rows (4 or 8), and each row's 16-byte header (d, dmin and the 12 scale bytes) is one uint4 load decoded in registers,
++// with no branch between the lanes. The 8 lanes of a block and the sums are as in the vector kernel.
++// With use_gate (one token) it also reads the FFN's gate rows, x being up, and applies the GLU, as the vector kernel does.
++template <int ncols_dst, int rows_per_warp, bool use_gate>
++__launch_bounds__(DUO_VEC_WARPS*WARP_SIZE, 1)
++static __global__ void duo_mmvq_q4k_multi(
++        const block_q4_K * __restrict__ x, const block_q4_K * __restrict__ xg, const block_q8_1 * __restrict__ y,
++        float * __restrict__ dst, const int blocks_per_row, const int nrows, const int stride_row_x, const int stride_col_y,
++        const int stride_col_dst, const ggml_glu_op glu_op, const float glu_limit) {
++    const int lane = threadIdx.x;
++    const int row0 = (blockIdx.x*DUO_VEC_WARPS + threadIdx.y) * rows_per_warp;
++    if (row0 >= nrows) {
++        return;
++    }
++    const int sub = lane & 7;
++    const int c   = sub >> 1;
++    const int i0  = (sub & 1) * 16;
++    const int ja  = 2*c;
++    const int hi  = c >= 2;            // sub-blocks 4..7 keep the top 2 bits of their scale and min elsewhere
++    const int sh  = 16 * (c & 1);      // the two scale bytes of sub-blocks 2c and 2c+1 inside each 32-bit word
++
++    float acc [ncols_dst][rows_per_warp];
++    float accg[ncols_dst][rows_per_warp];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++        for (int r = 0; r < rows_per_warp; ++r) {
++            acc[j][r]  = 0.0f;
++            accg[j][r] = 0.0f;
++        }
++    }
++
++    for (int kb = lane >> 3; kb < blocks_per_row; kb += WARP_SIZE/8) {
++        int   ya[ncols_dst][4], yb[ncols_dst][4], sa[ncols_dst], sb[ncols_dst];
++        float dya[ncols_dst], dyb[ncols_dst];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const block_q8_1 * ba = y + j*stride_col_y + kb*(QK_K/QK8_1) + ja;
++            const block_q8_1 * bb = ba + 1;
++            // q8_1 blocks are 36 bytes, so the token's values are only 4-byte aligned
++            const int * qa = (const int *) (ba->qs + i0);
++            const int * qb = (const int *) (bb->qs + i0);
++#pragma unroll
++            for (int t = 0; t < 4; ++t) {
++                ya[j][t] = qa[t];
++                yb[j][t] = qb[t];
++            }
++            sa[j] = 0;
++            sb[j] = 0;
++#pragma unroll
++            for (int t = 0; t < 4; ++t) {
++                sa[j] = ggml_cuda_dp4a(0x01010101, ya[j][t], sa[j]);
++                sb[j] = ggml_cuda_dp4a(0x01010101, yb[j][t], sb[j]);
++            }
++            dya[j] = __low2float(ba->ds);
++            dyb[j] = __low2float(bb->ds);
++        }
++#pragma unroll
++        for (int g = 0; g < (use_gate ? 2 : 1); ++g) {
++#pragma unroll
++        for (int r = 0; r < rows_per_warp; ++r) {
++            if (row0 + r >= nrows) {
++                break;
++            }
++            const uint4 * bx = (const uint4 *) ((g ? xg : x) + (int64_t)(row0 + r)*stride_row_x + kb);
++            const uint4 h = bx[0];             // d, dmin, scales[0..11]
++            const uint4 q = bx[1 + sub];       // 16 of the 128 quant bytes
++            const float2 dm = __half22float2(*((const half2 *) &h.x));
++            const uint32_t Y = h.y >> sh, Z = h.z >> sh, W = h.w >> sh;
++            const int sca = hi ? (int) ((W & 0xF)        | (((Y >> 6) & 3) << 4))  : (int) (Y & 63);
++            const int ma  = hi ? (int) (((W >> 4) & 0xF) | (((Z >> 6) & 3) << 4))  : (int) (Z & 63);
++            const int scb = hi ? (int) (((W >> 8) & 0xF)  | (((Y >> 14) & 3) << 4)) : (int) ((Y >> 8) & 63);
++            const int mb  = hi ? (int) (((W >> 12) & 0xF) | (((Z >> 14) & 3) << 4)) : (int) ((Z >> 8) & 63);
++            const float dsa = dm.x * sca, msa = dm.y * ma, dsb = dm.x * scb, msb = dm.y * mb;
++            const int qv[4] = {(int) q.x, (int) q.y, (int) q.z, (int) q.w};
++            int qa[4], qb[4];
++#pragma unroll
++            for (int t = 0; t < 4; ++t) {
++                qa[t] =  qv[t]       & 0x0F0F0F0F;
++                qb[t] = (qv[t] >> 4) & 0x0F0F0F0F;
++            }
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                int da = 0, db = 0;
++#pragma unroll
++                for (int t = 0; t < 4; ++t) {
++                    da = ggml_cuda_dp4a(qa[t], ya[j][t], da);
++                    db = ggml_cuda_dp4a(qb[t], yb[j][t], db);
++                }
++                const float v = dya[j] * (dsa * da - msa * sa[j]) + dyb[j] * (dsb * db - msb * sb[j]);
++                if (g) {
++                    accg[j][r] += v;
++                } else {
++                    acc[j][r] += v;
++                }
++            }
++        }
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++        for (int r = 0; r < rows_per_warp; ++r) {
++            float v = warp_reduce_sum<WARP_SIZE>(acc[j][r]);
++            if constexpr (use_gate) {
++                const float gv = warp_reduce_sum<WARP_SIZE>(accg[j][r]);
++                v = ggml_cuda_op_glu_single(glu_op, gv, v, glu_limit);
++            }
++            if (lane == 0 && row0 + r < nrows) {
++                dst[j*stride_col_dst + row0 + r] = v;
++            }
++        }
++    }
++    GGML_UNUSED(glu_limit);
++}
++
++template <int ncols_dst, int rows_per_warp>
++static void duo_mmvq_q4k_multi_launch(const void * vx, const void * vgate, const void * vy, float * dst, const int ncols_x,
++        const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst, const ggml_glu_op glu_op,
++        const float glu_limit, cudaStream_t stream) {
++    const int  rows_per_block = DUO_VEC_WARPS * rows_per_warp;
++    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, 1, 1);
++    const dim3 block_dims(WARP_SIZE, DUO_VEC_WARPS, 1);
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++    if constexpr (ncols_dst == 1) {
++        if (vgate) {
++            ggml_cuda_kernel_launch(duo_mmvq_q4k_multi<1, rows_per_warp, true>, launch_params, (const block_q4_K *) vx,
++                (const block_q4_K *) vgate, (const block_q8_1 *) vy, dst, ncols_x / QK_K, nrows_x, stride_row_x, stride_col_y,
++                stride_col_dst, glu_op, glu_limit);
++            return;
++        }
++    }
++    ggml_cuda_kernel_launch(duo_mmvq_q4k_multi<ncols_dst, rows_per_warp, false>, launch_params, (const block_q4_K *) vx,
++        (const block_q4_K *) nullptr, (const block_q8_1 *) vy, dst, ncols_x / QK_K, nrows_x, stride_row_x, stride_col_y,
++        stride_col_dst, glu_op, glu_limit);
++}
++
++// the shared copy of the tokens has to fit in 24 KiB, so that 4 blocks still fit on each of the 1080 Ti's units
++#define DUO_VEC_SMEM_MAX (24*1024)
++
++template <int ncols_dst, int rows_per_warp, bool smem_y>
++static void duo_mmvq_q4k_vec_launch(const void * vx, const void * vgate, const void * vy, float * dst, const int ncols_x,
++        const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst, const ggml_glu_op glu_op,
++        const float glu_limit, cudaStream_t stream) {
++    const int  rows_per_block = DUO_VEC_WARPS * rows_per_warp;
++    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, 1, 1);
++    const dim3 block_dims(WARP_SIZE, DUO_VEC_WARPS, 1);
++    const int  smem = smem_y ? ncols_dst * (ncols_x / QK8_1) * (int) sizeof(block_q8_1) : 0;
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, smem, stream);
++    if (vgate) {
++        ggml_cuda_kernel_launch(duo_mmvq_q4k_vec<ncols_dst, rows_per_warp, true, smem_y>, launch_params, (const block_q4_K *) vx,
++            (const block_q4_K *) vgate, (const block_q8_1 *) vy, dst, ncols_x / QK_K, nrows_x, stride_row_x, stride_col_y,
++            stride_col_dst, glu_op, glu_limit);
++    } else {
++        ggml_cuda_kernel_launch(duo_mmvq_q4k_vec<ncols_dst, rows_per_warp, false, smem_y>, launch_params, (const block_q4_K *) vx,
++            (const block_q4_K *) nullptr, (const block_q8_1 *) vy, dst, ncols_x / QK_K, nrows_x, stride_row_x, stride_col_y,
++            stride_col_dst, glu_op, glu_limit);
++    }
++}
++
++// 9: 1 row a warp, 10: 2 rows, 11: 4 rows, 12: 2 rows with the tokens in shared memory, 13: 4 rows with them there.
++// 12 and 13 fall back to 10 and 11 when the tokens don't fit in DUO_VEC_SMEM_MAX.
++// 14: the multi-token kernel with 4 rows a warp, 15: with 8 rows. Both take the gate on one token (the FFN's gate and up
++// in one pass) too
++template <int ncols_dst>
++static void duo_mmvq_q4k_vec_pick(const int want, const void * vx, const void * vgate, const void * vy, float * dst,
++        const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
++        const ggml_glu_op glu_op, const float glu_limit, cudaStream_t stream) {
++    const bool fits = ncols_dst * (ncols_x / QK8_1) * (int) sizeof(block_q8_1) <= DUO_VEC_SMEM_MAX;
++    const int  v    = want - DUO_MMVQ_NCFG;
++#define DUO_VEC_GO(R, S) duo_mmvq_q4k_vec_launch<ncols_dst, R, S>(vx, vgate, vy, dst, ncols_x, nrows_x, stride_row_x, \
++        stride_col_y, stride_col_dst, glu_op, glu_limit, stream)
++    if (v == 6) {
++        duo_mmvq_q4k_multi_launch<ncols_dst, 4>(vx, vgate, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
++                                                glu_op, glu_limit, stream);
++    } else if (v == 7) {
++        duo_mmvq_q4k_multi_launch<ncols_dst, 8>(vx, vgate, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
++                                                glu_op, glu_limit, stream);
++    } else if (v == 1) {
++        DUO_VEC_GO(1, false);
++    } else if (v == 2 || (v == 4 && !fits)) {
++        DUO_VEC_GO(2, false);
++    } else if (v == 3 || (v == 5 && !fits)) {
++        DUO_VEC_GO(4, false);
++    } else if (v == 4) {
++        DUO_VEC_GO(2, true);
++    } else {
++        DUO_VEC_GO(4, true);
++    }
++#undef DUO_VEC_GO
++}
++
++// returns false when no duo block shape applies, so llama.cpp's own launch runs
++template <ggml_type type, int c_ncols_dst, int cfg = 1>
++static bool duo_mmvq_try(int want, const ggml_cuda_mm_fusion_args_device & fusion, const int nrows_x, const int nchannels_dst,
++        const int nsamples_dst, const int warp_size,
++        const void * vx, const void * vy, const int32_t * ids, void * dst,
++        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
++        const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
++        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
++        const uint32_t ids_stride, cudaStream_t stream) {
++    if constexpr (cfg > DUO_MMVQ_NCFG) {
++        return false;
++    } else {
++        if (want == cfg) {
++            const int rpb = duo_mmvq_rpb(cfg);
++            const dim3 block_nums((nrows_x + rpb - 1) / rpb, nchannels_dst + (fusion.shared_up != nullptr), nsamples_dst);
++            const dim3 block_dims(warp_size, duo_mmvq_nwarps(cfg), 1);
++            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, cfg>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst,
++                nchannels_y, stride_row_x, stride_col_y, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y,
++                stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, block_nums, block_dims, 0,
++                ids_stride, stream);
++            return true;
++        }
++        return duo_mmvq_try<type, c_ncols_dst, cfg + 1>(want, fusion, nrows_x, nchannels_dst, nsamples_dst, warp_size, vx, vy, ids, dst,
++            type_dst, ncols_x, nrows_dst, nchannels_y, stride_row_x, stride_col_y, stride_col_dst, channel_ratio, stride_channel_x,
++            stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++    }
++}
++
+ template <ggml_type type>
+ static void mul_mat_vec_q_switch_ncols_dst(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
+@@ -1446,6 +1813,56 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         return;
+     }
+ 
++    if constexpr (type == GGML_TYPE_Q4_K) {
++        const int want = table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? duo_mmvq_cfg(ncols_dst == 1) : 0;
++        // the duo vector kernel takes the plain case: one matrix, no expert ids, an F32 result, and on one token an
++        // optional gate (the FFN's gate and up in one pass) with no bias or scale
++        const bool plain = ids == nullptr && nchannels_dst == 1 && nsamples_dst == 1 && type_dst == GGML_TYPE_F32 &&
++            fusion.x_bias == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
++            fusion.shared_up == nullptr && (fusion.gate == nullptr || ncols_dst == 1) && ncols_x % QK_K == 0 &&
++            ((uintptr_t) vx % 16) == 0 && (fusion.gate == nullptr || ((uintptr_t) fusion.gate % 16) == 0) &&
++            (stride_row_x * (int) sizeof(block_q4_K)) % 16 == 0;
++        if (want > DUO_MMVQ_NCFG && plain) {
++            static bool vlogged = false;
++            if (!vlogged) {
++                vlogged = true;
++                GGML_LOG_INFO("%s: duo q4_K vector kernel, option %d\n", __func__, want);
++            }
++#define DUO_VEC_CASE(N) case N: \
++                duo_mmvq_q4k_vec_pick<N>(want, vx, fusion.gate, vy, (float *) dst, ncols_x, nrows_x, \
++                    stride_row_x, stride_col_y, stride_col_dst, fusion.glu_op, fusion.glu_limit, stream); \
++                return;
++            switch (ncols_dst) {
++                DUO_VEC_CASE(1) DUO_VEC_CASE(2) DUO_VEC_CASE(3) DUO_VEC_CASE(4)
++                DUO_VEC_CASE(5) DUO_VEC_CASE(6) DUO_VEC_CASE(7) DUO_VEC_CASE(8)
++                default: break;
++            }
++#undef DUO_VEC_CASE
++        }
++        if (want > 0 && want <= DUO_MMVQ_NCFG) {
++            const int nch = nchannels_dst;
++            bool done = false;
++#define DUO_MMVQ_CASE(N) case N: done = duo_mmvq_try<type, N>(want, fusion, nrows_x, nch, nsamples_dst, warp_size, vx, vy, ids, dst, \
++                type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, \
++                stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream); break;
++            switch (ncols_dst) {
++                DUO_MMVQ_CASE(1) DUO_MMVQ_CASE(2) DUO_MMVQ_CASE(3) DUO_MMVQ_CASE(4)
++                DUO_MMVQ_CASE(5) DUO_MMVQ_CASE(6) DUO_MMVQ_CASE(7) DUO_MMVQ_CASE(8)
++                default: break;
++            }
++#undef DUO_MMVQ_CASE
++            if (done) {
++                static bool logged = false;
++                if (!logged) {
++                    logged = true;
++                    GGML_LOG_INFO("%s: duo q4_K mat-vec block shape: %d warps x %d rows (DUO_MMVQ_Q4K_1=%d, DUO_MMVQ_Q4K_N=%d)\n", __func__,
++                                  duo_mmvq_nwarps(want), duo_mmvq_rpb(want), duo_mmvq_cfg(true), duo_mmvq_cfg(false));
++                }
++                return;
++            }
++        }
++    }
++
+     switch (ncols_dst) {
+         case 1: {
+             // static, else MSVC lambda capture breaks the constexpr uses below

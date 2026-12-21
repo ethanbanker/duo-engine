@@ -1,0 +1,31 @@
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 547640ff3..e5e970bed 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -629,7 +629,25 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+ 
+ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+     auto * output = get_lm_head(*this, model);
+-    cur = build_lora_mm(output, cur);
++
++    // duo engine: DUO_DRAFT_VOCAB=N scores only the first N tokens of the shared lm head (the most common ones in BPE
++    // vocabularies) for the draft. The target still verifies every drafted token against its full vocabulary, so the
++    // output is unchanged; drafts of rarer tokens are lost. The rest of the vocabulary gets -inf.
++    static const int64_t duo_nv = [] { const char * e = getenv("DUO_DRAFT_VOCAB"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
++    const int64_t n_vocab_full = (int64_t) model.vocab.n_tokens();
++    if (!model.d2t && duo_nv > 0 && duo_nv < n_vocab_full && output->ne[1] >= n_vocab_full) {
++        static bool duo_logged = false;
++        if (!duo_logged) {
++            duo_logged = true;
++            LLAMA_LOG_INFO("%s: duo draft vocab: the draft scores the first %lld of %lld tokens\n", __func__, (long long) duo_nv, (long long) n_vocab_full);
++        }
++        ggml_tensor * head = ggml_view_2d(ctx0, output, output->ne[0], duo_nv, output->nb[1], 0);
++        cur = ggml_mul_mat(ctx0, head, cur);
++        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_full - duo_nv, cur->ne[1]), -INFINITY);
++        cur = ggml_concat(ctx0, cur, rest, 0);
++    } else {
++        cur = build_lora_mm(output, cur);
++    }
+ 
+     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

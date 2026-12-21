@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="318" viewBox="0 0 820 318" role="img" aria-label="Glimmer 1.5 30B: one agent worker turn">
+<style>
+.bg{fill:#ffffff}.t{fill:#191919;font:600 15px system-ui,-apple-system,'Segoe UI',sans-serif}
+.s{fill:#666666;font:12px system-ui,-apple-system,'Segoe UI',sans-serif}.l{fill:#191919;font:13px system-ui,-apple-system,'Segoe UI',sans-serif}
+.v{fill:#191919;font:600 13px system-ui,-apple-system,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums}
+.ax{stroke:#d0d0d0;stroke-width:1}.ref{stroke:#666666;stroke-width:1.5;stroke-dasharray:6 4}
+.c1{fill:#257de0}.c2{fill:#f47230}
+@media (prefers-color-scheme: dark){.bg{fill:#191919}.t,.l,.v{fill:#efefef}.s{fill:#9c9c9c}.ax{stroke:#3a3a3a}.ref{stroke:#9c9c9c}.c1{fill:#338ced}.c2{fill:#e76624}}
+</style>
+<rect class="bg" width="820" height="318" rx="10"/>
+<text class="t" x="20" y="30">Glimmer 1.5 30B: one agent worker turn</text>
+<text class="s" x="20" y="50">Seconds from sending a turn to a finished answer, thinking on (lower is better). RX 7800 XT + GTX 1080 Ti.</text>
+<line class="ax" x1="360" y1="60" x2="360" y2="256"/>
+<text class="l" x="348" y="81.5" text-anchor="end">First working setup (Dec 20)</text>
+<path class="c1" d="M360.0,66.0 h331.3 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-331.3 z"/>
+<text class="v" x="703.3125" y="81.5">29.0 s</text>
+<text class="l" x="348" y="121.5" text-anchor="end">Drafting depth and prompt batch tuned</text>
+<path class="c1" d="M360.0,106.0 h317.4 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-317.4 z"/>
+<text class="v" x="689.4375" y="121.5">27.8 s</text>
+<text class="l" x="348" y="161.5" text-anchor="end">Engine's own 1080 Ti q4_K kernel</text>
+<path class="c1" d="M360.0,146.0 h304.7 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-304.7 z"/>
+<text class="v" x="676.71875" y="161.5">26.7 s</text>
+<text class="l" x="348" y="201.5" text-anchor="end">73% of layers on the Radeon</text>
+<path class="c1" d="M360.0,186.0 h279.3 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-279.3 z"/>
+<text class="v" x="651.28125" y="201.5">24.5 s</text>
+<text class="l" x="348" y="241.5" text-anchor="end">Multi-token kernel + 384-token prompt pieces</text>
+<path class="c1" d="M360.0,226.0 h267.7 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-267.7 z"/>
+<text class="v" x="639.71875" y="241.5">23.5 s</text>
+<text class="s" x="20" y="304">Each step measured on the desktop against the step before it, with full worker turns. 19% faster overall.</text>
+</svg>

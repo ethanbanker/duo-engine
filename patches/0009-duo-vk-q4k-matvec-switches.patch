@@ -1,0 +1,320 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0a34baf..f37c9d2 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3710,6 +3710,48 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     // mul mat vec
+ 
++    // duo engine: switches for the q4_K mat-vec on the Radeon, so the tuner can try them inside the model.
++    //   DUO_VK_Q4K_ROWS1 / DUO_VK_Q4K_ROWSN  rows per workgroup, integer dot path, 1 token / more tokens (1, 2, 4, 8)
++    //   DUO_VK_Q4K_DROWS1                    rows per workgroup, plain dequant path, 1 token (1, 2, 4, 8)
++    //   DUO_VK_Q4K_SUBGROUP                  subgroup (wave) size for the q4_K mat-vec shaders (32 or 64)
++    const auto duo_vk_env = [](const char * name, int def) {
++        const char * v = getenv(name);
++        if (v == nullptr || *v == 0) {
++            return def;
++        }
++        const int x = atoi(v);
++        return (x == 1 || x == 2 || x == 4 || x == 8 || x == 16 || x == 32 || x == 64) ? x : def;
++    };
++    const int duo_q4k_rows1  = duo_vk_env("DUO_VK_Q4K_ROWS1", 0);
++    const int duo_q4k_rowsn  = duo_vk_env("DUO_VK_Q4K_ROWSN", 0);
++    const int duo_q4k_drows1 = duo_vk_env("DUO_VK_Q4K_DROWS1", 0);
++    int duo_q4k_subgroup     = duo_vk_env("DUO_VK_Q4K_SUBGROUP", 0);
++    //   DUO_VK_Q4K_DUO=1                     the engine's own q4_K x q8_1 shader (16-byte weight loads) on the integer dot path
++    const bool duo_q4k_own   = getenv("DUO_VK_Q4K_DUO") != nullptr && atoi(getenv("DUO_VK_Q4K_DUO")) == 1;
++    if (duo_q4k_rows1 > 8 || duo_q4k_rowsn > 8 || duo_q4k_drows1 > 8) {
++        GGML_LOG_WARN("duo vk q4_K: rows above 8 are ignored\n");
++    }
++    if (duo_q4k_subgroup != 0 && duo_q4k_subgroup != 32 && duo_q4k_subgroup != 64) {
++        duo_q4k_subgroup = 0;
++    }
++    static bool duo_q4k_warned = false;
++    if (duo_q4k_subgroup != 0 && !(device->subgroup_size_control &&
++                                   device->subgroup_min_size <= (uint32_t)duo_q4k_subgroup &&
++                                   (uint32_t)duo_q4k_subgroup <= device->subgroup_max_size)) {
++        if (!duo_q4k_warned) {
++            duo_q4k_warned = true;
++            GGML_LOG_WARN("duo vk q4_K: subgroup size %d not supported on %s, ignored\n", duo_q4k_subgroup, device->name.c_str());
++        }
++        duo_q4k_subgroup = 0;
++    }
++    const auto duo_rows = [](int env, uint32_t def) { return (env >= 1 && env <= 8) ? (uint32_t)env : def; };
++    static bool duo_q4k_logged = false;
++    if ((duo_q4k_rows1 || duo_q4k_rowsn || duo_q4k_drows1 || duo_q4k_subgroup || duo_q4k_own) && !duo_q4k_logged) {
++        duo_q4k_logged = true;
++        GGML_LOG_INFO("duo vk q4_K mat-vec on %s: rows1=%d rowsN=%d drows1=%d subgroup=%d own shader=%d\n", device->name.c_str(),
++                      duo_q4k_rows1, duo_q4k_rowsn, duo_q4k_drows1, duo_q4k_subgroup, duo_q4k_own ? 1 : 0);
++    }
++
+     // the number of rows computed per shader depends on GPU model and quant
+     uint32_t rm_stdq = 1;
+     uint32_t rm_kq = 2;
+@@ -3784,7 +3826,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q8_0][i], "mul_mat_vec_q8_0_f32_f32", arr_dmmv_q8_0_f32_f32_len[reduc], arr_dmmv_q8_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f32_f32", arr_dmmv_q2_k_f32_f32_len[reduc16], arr_dmmv_q2_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f32_f32", arr_dmmv_q3_k_f32_f32_len[reduc16], arr_dmmv_q3_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q4_K][i], "mul_mat_vec_q4_k_f32_f32", arr_dmmv_q4_k_f32_f32_len[reduc16], arr_dmmv_q4_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
++            {
++                // duo engine: rows and subgroup size switches for q4_K
++                const uint32_t duo_r  = i == 0 ? duo_rows(duo_q4k_drows1, rm_kq) : rm_kq;
++                const bool     duo_sg = duo_q4k_subgroup != 0 && use_subgroups16;
++                const uint32_t duo_sz = duo_sg ? (uint32_t)duo_q4k_subgroup : subgroup_size16;
++                const uint32_t duo_wg = (w == DMMV_WG_SIZE_SUBGROUP) ? duo_sz : duo_sz * 4;
++                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q4_K][i], "mul_mat_vec_q4_k_f32_f32", arr_dmmv_q4_k_f32_f32_len[reduc16], arr_dmmv_q4_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {duo_r, 1, 1}, {duo_sg ? duo_wg : wg_size_subgroup16, duo_r, i+1}, 1, true, use_subgroups16, duo_sg ? duo_sz : force_subgroup_size16);
++            }
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q5_K][i], "mul_mat_vec_q5_k_f32_f32", arr_dmmv_q5_k_f32_f32_len[reduc16], arr_dmmv_q5_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f32_f32", arr_dmmv_q6_k_f32_f32_len[reduc16], arr_dmmv_q6_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_TQ1_0][i], "mul_mat_vec_tq1_0_f32_f32", arr_dmmv_tq1_0_f32_f32_len[reduc16], arr_dmmv_tq1_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+@@ -3814,7 +3863,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q8_0][i], "mul_mat_vec_q8_0_f16_f32", arr_dmmv_q8_0_f16_f32_len[reduc], arr_dmmv_q8_0_f16_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f16_f32", arr_dmmv_q2_k_f16_f32_len[reduc16], arr_dmmv_q2_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f16_f32", arr_dmmv_q3_k_f16_f32_len[reduc16], arr_dmmv_q3_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q4_K][i], "mul_mat_vec_q4_k_f16_f32", arr_dmmv_q4_k_f16_f32_len[reduc16], arr_dmmv_q4_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
++            {
++                // duo engine: rows and subgroup size switches for q4_K
++                const uint32_t duo_r  = i == 0 ? duo_rows(duo_q4k_drows1, rm_kq) : rm_kq;
++                const bool     duo_sg = duo_q4k_subgroup != 0 && use_subgroups16;
++                const uint32_t duo_sz = duo_sg ? (uint32_t)duo_q4k_subgroup : subgroup_size16;
++                const uint32_t duo_wg = (w == DMMV_WG_SIZE_SUBGROUP) ? duo_sz : duo_sz * 4;
++                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q4_K][i], "mul_mat_vec_q4_k_f16_f32", arr_dmmv_q4_k_f16_f32_len[reduc16], arr_dmmv_q4_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {duo_r, 1, 1}, {duo_sg ? duo_wg : wg_size_subgroup16, duo_r, i+1}, 1, true, use_subgroups16, duo_sg ? duo_sz : force_subgroup_size16);
++            }
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q5_K][i], "mul_mat_vec_q5_k_f16_f32", arr_dmmv_q5_k_f16_f32_len[reduc16], arr_dmmv_q5_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q6_K][i], "mul_mat_vec_q6_k_f16_f32", arr_dmmv_q6_k_f16_f32_len[reduc16], arr_dmmv_q6_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_TQ1_0][i], "mul_mat_vec_tq1_0_f16_f32", arr_dmmv_tq1_0_f16_f32_len[reduc16], arr_dmmv_tq1_0_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
+@@ -3852,7 +3908,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     {GGML_TYPE_MXFP4,  "mul_mat_vec_mxfp4_q8_1_f32",  arr_dmmv_mxfp4_q8_1_f32_len[reduc],  arr_dmmv_mxfp4_q8_1_f32_data[reduc],  2*rm_stdq_int},
+                     {GGML_TYPE_Q2_K,   "mul_mat_vec_q2_k_q8_1_f32",   arr_dmmv_q2_k_q8_1_f32_len[reduc],   arr_dmmv_q2_k_q8_1_f32_data[reduc],   2*rm_kq_int},
+                     {GGML_TYPE_Q3_K,   "mul_mat_vec_q3_k_q8_1_f32",   arr_dmmv_q3_k_q8_1_f32_len[reduc],   arr_dmmv_q3_k_q8_1_f32_data[reduc],   rm_kq_int},
+-                    {GGML_TYPE_Q4_K,   "mul_mat_vec_q4_k_q8_1_f32",   arr_dmmv_q4_k_q8_1_f32_len[reduc],   arr_dmmv_q4_k_q8_1_f32_data[reduc],   rm_kq_int},
++                    {GGML_TYPE_Q4_K,   duo_q4k_own ? "mul_mat_vec_q4_k_q8_1_f32_duo" : "mul_mat_vec_q4_k_q8_1_f32",
++                                       duo_q4k_own ? arr_dmmv_q4_k_q8_1_f32_duo_len[reduc] : arr_dmmv_q4_k_q8_1_f32_len[reduc],
++                                       duo_q4k_own ? arr_dmmv_q4_k_q8_1_f32_duo_data[reduc] : arr_dmmv_q4_k_q8_1_f32_data[reduc], rm_kq_int},
+                     {GGML_TYPE_Q5_K,   "mul_mat_vec_q5_k_q8_1_f32",   arr_dmmv_q5_k_q8_1_f32_len[reduc],   arr_dmmv_q5_k_q8_1_f32_data[reduc],   rm_kq_int},
+                     {GGML_TYPE_Q6_K,   "mul_mat_vec_q6_k_q8_1_f32",   arr_dmmv_q6_k_q8_1_f32_len[reduc],   arr_dmmv_q6_k_q8_1_f32_data[reduc],   rm_kq_int},
+                     {GGML_TYPE_IQ1_S,  "mul_mat_vec_iq1_s_q8_1_f32",  arr_dmmv_iq1_s_q8_1_f32_len[reduc],  arr_dmmv_iq1_s_q8_1_f32_data[reduc],  rm_iq_int(i)},
+@@ -3866,12 +3924,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     // Four rows can be slower for these quants on the AMD proprietary driver.
+                     const bool use_default_rows = rdna4_amd_prop &&
+                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
+-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
++                    uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
++                    uint32_t duo_wg_int = wg_size_subgroup_int;
++                    uint32_t duo_sg_int = subgroup_size_int;
++                    if (shader.type == GGML_TYPE_Q4_K) {
++                        // duo engine: rows and subgroup size switches for q4_K
++                        rows = i == 0 ? duo_rows(duo_q4k_rows1, rows) : duo_rows(duo_q4k_rowsn, rows);
++                        if (duo_q4k_subgroup != 0 && use_subgroups) {
++                            duo_sg_int = (uint32_t)duo_q4k_subgroup;
++                            duo_wg_int = (w == DMMV_WG_SIZE_SUBGROUP) ? duo_sg_int : duo_sg_int * 4;
++                        }
++                    }
+ 
+                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
+                                             shader.name, shader.shader_size, shader.shader_data, "main", mul_mat_vec_num_bindings,
+-                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},
+-                                            1, true, use_subgroups, subgroup_size_int);
++                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {duo_wg_int, rows, i+1},
++                                            1, true, use_subgroups, duo_sg_int);
+                 }
+             }
+         }
+@@ -5494,6 +5562,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->integer_dot_signed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
+         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
++        // duo engine test hook: DUO_VK_INT_DOT_ANY=1 keeps the integer dot path where the driver has it but not in hardware (llvmpipe)
++        const bool duo_int_dot_any = getenv("DUO_VK_INT_DOT_ANY") != nullptr;
++        if (duo_int_dot_any && device->integer_dot_product) {
++            device->integer_dot_signed = true;
++        }
+         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
+         if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
+             device->integer_dot_product = false;
+@@ -6998,8 +7071,20 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+         }
+     }
+ 
++    // duo engine: DUO_VK_Q4K_WG=1 uses the large workgroup (4 subgroups) for q4_K, 0 the single subgroup
++    static const int duo_q4k_wg = getenv("DUO_VK_Q4K_WG") != nullptr ? atoi(getenv("DUO_VK_Q4K_WG")) : -1;
++    const bool duo_wg_set = a_type == GGML_TYPE_Q4_K && (duo_q4k_wg == 0 || duo_q4k_wg == 1);
++    if (duo_wg_set) {
++        static bool duo_wg_logged = false;
++        if (!duo_wg_logged) {
++            duo_wg_logged = true;
++            GGML_LOG_INFO("duo vk q4_K mat-vec workgroup: %s\n", duo_q4k_wg == 1 ? "large (4 subgroups)" : "one subgroup");
++        }
++        dmmv_wg = duo_q4k_wg == 1 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
++    }
++
+     if (b_type == GGML_TYPE_Q8_1) {
+-        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
++        if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !duo_wg_set) {
+             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+         }
+         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
+@@ -8393,6 +8478,17 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         return false;
+     }
+ 
++    // duo engine: DUO_VK_Q4K_MMVQ1=1 sends one-token q4_K mat-vecs to the integer dot path, 0 to the plain dequant path
++    static const int duo_q4k_mmvq1 = getenv("DUO_VK_Q4K_MMVQ1") != nullptr ? atoi(getenv("DUO_VK_Q4K_MMVQ1")) : -1;
++    if (src0_type == GGML_TYPE_Q4_K && n == 1 && (duo_q4k_mmvq1 == 0 || duo_q4k_mmvq1 == 1)) {
++        static bool duo_path_logged = false;
++        if (!duo_path_logged) {
++            duo_path_logged = true;
++            GGML_LOG_INFO("duo vk q4_K mat-vec path for one token: %s\n", duo_q4k_mmvq1 == 1 ? "integer dot" : "plain dequant");
++        }
++        return duo_q4k_mmvq1 == 1 && device->integer_dot_product;
++    }
++
+     // MMVQ is generally good for batches
+     if (n > 1) {
+         return true;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4k_duo.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4k_duo.comp
+new file mode 100644
+index 0000000..591f01c
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4k_duo.comp
+@@ -0,0 +1,113 @@
++#version 450
++
++// duo engine: q4_K x q8_1 mat-vec with 16-byte weight loads.
++// 8 invocations share one q4_K superblock (256 weights, 144 bytes): invocation s (0..7) reads the
++// 16 bytes qs[16*s .. 16*s+15] as one uvec4, which hold 16 weights of sub-block 2*(s/2) (low nibbles)
++// and the same 16 positions of sub-block 2*(s/2)+1 (high nibbles), and the matching 16 + 16 values of
++// the 8-bit token as two ivec4 loads. A subgroup of 64 reads 8 superblocks of a row per step.
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_integer_dot_product : require
++
++#define MMQ
++#define B_TYPE block_q8_1_x4_packed128
++
++#include "mul_mat_vec_base.glsl"
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout (binding = 0) readonly buffer A_PACKED128 {block_q4_K_packed128 data_a_p128[];};
++
++FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
++
++uint duo_byte(const uvec3 s, const uint k) {
++    return (s[k >> 2] >> (8 * (k & 3))) & 0xFF;
++}
++
++// 6-bit scale and min of sub-block j (0..7), as ggml's get_scale_min_k4
++vec2 duo_scale_min(const uvec3 s, const uint j) {
++    if (j < 4) {
++        return vec2(float(duo_byte(s, j) & 63), float(duo_byte(s, j + 4) & 63));
++    }
++    return vec2(float((duo_byte(s, j + 4) & 0xF) | ((duo_byte(s, j - 4) >> 6) << 4)),
++                float((duo_byte(s, j + 4) >> 4)  | ((duo_byte(s, j)     >> 6) << 4)));
++}
++
++void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
++    uint a_offset, b_offset, d_offset;
++    get_offsets(a_offset, b_offset, d_offset);
++
++    const uint nb  = p.ncols / QUANT_K;          // superblocks per row
++    const uint tid = gl_LocalInvocationID.x;
++    const uint s   = tid & 7;                     // which 16 bytes of the superblock's quants
++    const uint grp = tid >> 3;                    // which superblock in this step
++    const uint ngrp = BLOCK_SIZE >> 3;
++    const uint c   = s >> 1;                      // 64-weight chunk: sub-blocks 2c and 2c+1
++    const uint half_i = s & 1;                    // first or second 16 weights of each sub-block
++
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++            temp[j][n] = FLOAT_TYPE(0);
++        }
++    }
++
++    for (uint blk = grp; blk < nb; blk += ngrp) {
++        // weights first, for every row, so the loads are all in flight together
++        uvec4 qv[NUM_ROWS];
++        uvec4 hv[NUM_ROWS];
++        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++            if (n < num_rows) {
++                const uint ib = a_offset + (first_row + n) * nb + blk;
++                hv[n] = data_a_p128[ib].q4k[0];
++                qv[n] = data_a_p128[ib].q4k[1 + s];
++            }
++        }
++
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            // q8_1 blocks of sub-blocks 2c and 2c+1 of this superblock, in this column
++            const uint b8  = (j * p.batch_stride_b + b_offset) / QUANT_K_Q8_1 + blk * 8 + 2 * c;
++            const uint b8b = b8 + 1;
++            const ivec4 ya = data_b[b8  / 4].qs[(b8  % 4) * 2 + half_i];
++            const ivec4 yb = data_b[b8b / 4].qs[(b8b % 4) * 2 + half_i];
++            const float dya = float(data_b[b8  / 4].ds[b8  % 4].x);
++            const float dyb = float(data_b[b8b / 4].ds[b8b % 4].x);
++
++            const int ones = 0x01010101;
++            const int sya = dotPacked4x8EXT(ya.x, ones) + dotPacked4x8EXT(ya.y, ones) + dotPacked4x8EXT(ya.z, ones) + dotPacked4x8EXT(ya.w, ones);
++            const int syb = dotPacked4x8EXT(yb.x, ones) + dotPacked4x8EXT(yb.y, ones) + dotPacked4x8EXT(yb.z, ones) + dotPacked4x8EXT(yb.w, ones);
++
++            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++                if (n < num_rows) {
++                    const uvec4 q = qv[n];
++                    const ivec4 qa = ivec4(q & 0x0F0F0F0F);
++                    const ivec4 qb = ivec4((q >> 4) & 0x0F0F0F0F);
++                    const int da = dotPacked4x8EXT(qa.x, ya.x) + dotPacked4x8EXT(qa.y, ya.y) + dotPacked4x8EXT(qa.z, ya.z) + dotPacked4x8EXT(qa.w, ya.w);
++                    const int db = dotPacked4x8EXT(qb.x, yb.x) + dotPacked4x8EXT(qb.y, yb.y) + dotPacked4x8EXT(qb.z, yb.z) + dotPacked4x8EXT(qb.w, yb.w);
++
++                    const vec2 dm = unpackHalf2x16(hv[n].x);  // d, dmin
++                    const uvec3 sc = hv[n].yzw;
++                    const vec2 sma = duo_scale_min(sc, 2 * c);
++                    const vec2 smb = duo_scale_min(sc, 2 * c + 1);
++
++                    temp[j][n] += FLOAT_TYPE(dya * (dm.x * sma.x * float(da) - dm.y * sma.y * float(sya)) +
++                                             dyb * (dm.x * smb.x * float(db) - dm.y * smb.y * float(syb)));
++                }
++            }
++        }
++    }
++
++    reduce_result(temp, d_offset, first_row, num_rows, tid);
++}
++
++void main() {
++    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
++
++    if (first_row + NUM_ROWS <= p.stride_d) {
++        compute_outputs(first_row, NUM_ROWS);
++    } else {
++        if (first_row >= p.stride_d) {
++            return;
++        }
++        compute_outputs(first_row, p.stride_d - first_row);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index d54b501..7325211 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -496,6 +496,12 @@ void process_shaders() {
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
++            if (tname == "q4_k") {
++                // duo engine: q4_K mat-vec with 16-byte weight loads
++                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_duo", "mul_mat_vec_q4k_duo.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
++                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_duo_subgroup", "mul_mat_vec_q4k_duo.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
++                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_duo_subgroup_no_shmem", "mul_mat_vec_q4k_duo.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
++            }
+ 
+             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+@@ -1016,6 +1022,9 @@ void write_output_files(const char * header, const char * source) {
+             if (btype != "f16") {
+                 write_dmmv(type, btype, true, "");
+             }
++            if (btype == "q8_1" && type == "q4_k") {
++                write_dmmv(type, btype, false, "_duo");  // duo engine
++            }
+             if (btype != "q8_1" && (type == "mxfp4" || type == "nvfp4" || type == "f8_e4m3")) {
+                 const char * variant_suffix = type == "f8_e4m3" ? "_native" : "_ocp";
+                 write_dmmv(type, btype, false, variant_suffix);

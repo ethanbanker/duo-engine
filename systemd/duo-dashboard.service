@@ -1,0 +1,11 @@
+[Unit]
+Description=Duo engine status dashboard on port 8090 (dashboard/server.py)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/duo-engine/dashboard/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

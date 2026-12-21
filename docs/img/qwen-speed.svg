@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="238" viewBox="0 0 820 238" role="img" aria-label="Qwen4-35B-A3B: writing speed">
+<style>
+.bg{fill:#ffffff}.t{fill:#191919;font:600 15px system-ui,-apple-system,'Segoe UI',sans-serif}
+.s{fill:#666666;font:12px system-ui,-apple-system,'Segoe UI',sans-serif}.l{fill:#191919;font:13px system-ui,-apple-system,'Segoe UI',sans-serif}
+.v{fill:#191919;font:600 13px system-ui,-apple-system,'Segoe UI',sans-serif;font-variant-numeric:tabular-nums}
+.ax{stroke:#d0d0d0;stroke-width:1}.ref{stroke:#666666;stroke-width:1.5;stroke-dasharray:6 4}
+.c1{fill:#257de0}.c2{fill:#f47230}
+@media (prefers-color-scheme: dark){.bg{fill:#191919}.t,.l,.v{fill:#efefef}.s{fill:#9c9c9c}.ax{stroke:#3a3a3a}.ref{stroke:#9c9c9c}.c1{fill:#338ced}.c2{fill:#e76624}}
+</style>
+<rect class="bg" width="820" height="238" rx="10"/>
+<text class="t" x="20" y="30">Qwen4-35B-A3B: writing speed</text>
+<text class="s" x="20" y="50">Tokens per second while writing a reply, short context (higher is better).</text>
+<line class="ax" x1="330" y1="60" x2="330" y2="176"/>
+<text class="l" x="318" y="81.5" text-anchor="end">Ollama (Radeon, part of the model in RAM)</text>
+<path class="c1" d="M330.0,66.0 h156.0 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-156.0 z"/>
+<text class="v" x="498.0" y="81.5">~24 tok/s</text>
+<text class="l" x="318" y="121.5" text-anchor="end">llama.cpp, both cards by hand</text>
+<path class="c1" d="M330.0,106.0 h271.3 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-271.3 z"/>
+<text class="v" x="613.3333333333333" y="121.5">41.3 tok/s</text>
+<text class="l" x="318" y="161.5" text-anchor="end">Duo engine, both cards, one process</text>
+<path class="c1" d="M330.0,146.0 h346.7 a4,4 0 0 1 4,4 v14.0 a4,4 0 0 1 -4,4 h-346.7 z"/>
+<text class="v" x="688.6666666666667" y="161.5">52.6 tok/s</text>
+<text class="s" x="20" y="224">Measured Dec 18, 2026. Duo engine keeps 45 tok/s at 128K context and 40 tok/s at 256K.</text>
+</svg>
