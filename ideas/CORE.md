@@ -49,3 +49,16 @@ The engine switch is patch 0011 (`llama_duo_set_routed`); the test tool is `tool
 - **Holds:** at some share of hard tokens up to 20%, the giant decides at least 95% of them the same way with routed experts off on the rest, and clearly worse with them off everywhere. Next step: a real engine loop and a task-accuracy test (answers right or wrong, not just token matches).
 - **Half holds:** its memory survives, but routed experts don't matter on the hard tokens either. Then try the bigger pair.
 - **Fails:** decisions change too often. Next variant: keep the top routed expert on easy tokens. That's a quarter of the routed bytes for top-4 models, an eighth for top-8.
+
+## Result, Dec 21, 2026: the hypothesis fails
+
+Run on the desktop with Qwen3-30B-A3B as the giant and Qwen3-1.7B on the card (28 answers, 7,168 tokens):
+
+| share of tokens hard | giant decides them the same, routed experts off on the rest | same, only its top expert on the rest | small model alone |
+|---|---|---|---|
+| 5% | 9.3% | 11.3% | 30.5% |
+| 10% | 18.7% | 16.3% | 36.7% |
+| 20% | 27.9% | 21.0% | 44.0% |
+| 30% | 37.7% | 31.9% | 49.9% |
+
+The hypothesis needed 95%. The giant does worse than the small model alone, so its memory of every token depends on its routed experts, the easy ones included, and even its top expert alone isn't enough. The card model also flags only 30% of its own mistakes at a 10% share (AUROC 0.86). This pair has no shared expert, so it is the hardest case for the idea, but a 9-38% result leaves no room for a model with shared experts to reach 95%. Idea closed.

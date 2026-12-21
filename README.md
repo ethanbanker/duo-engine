@@ -131,7 +131,7 @@ Turns are compared with the model's thinking held at a fixed length, because a d
 
 ## New ideas under test
 
-[ideas/README.md](ideas/README.md) lists five ideas for a bigger jump on these cards, which ones are already known, and the test that proves or kills each. `./install.sh ideas` runs the cheap ones (read-only), and `./install.sh copy-draft on` tries copy drafting on live Hermes jobs. [ideas/CORE.md](ideas/CORE.md) is a bigger bet, on running giant mixture-of-experts models from a 16 GB card, tested with `./install.sh giant-test`.
+[ideas/README.md](ideas/README.md) lists five ideas for a bigger jump on these cards, which ones are already known, and the test that proves or kills each. `./install.sh ideas` runs the cheap ones (read-only), and `./install.sh copy-draft on` tries copy drafting on live Hermes jobs. [ideas/CORE.md](ideas/CORE.md) was a bigger bet, on running giant mixture-of-experts models from a 16 GB card; `./install.sh giant-test` disproved it on Dec 21.
 
 ## Using it with Hermes
 
