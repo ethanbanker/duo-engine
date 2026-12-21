@@ -4474,6 +4474,75 @@ def cmd_cache_reuse(args):
     restart_engine()
 
 
+def cmd_ideas(args):
+    """the three cheap tests from ideas/README.md, one after the other: tighter weights (reads the Glimmer file), the cost
+    of wide checks (asks the running engine), and copy drafting replayed on Hermes' saved jobs. Read-only."""
+    sg = read_start_glimmer()
+    model = args.glimmer_model or (sg or {}).get("model")
+    d = ROOT / "ideas"
+    py = sys.executable or "python3"
+    out = ROOT / "ideas-results.md"
+    parts = []
+    say("1/3 Tighter weights: measuring how compressible Glimmer's stored bits are (a minute or two)")
+    if model and Path(model).exists():
+        run([py, str(d / "weight_entropy.py"), "--model", model, "--out", str(ROOT / "ideas-entropy-results.md")])
+        parts.append(ROOT / "ideas-entropy-results.md")
+    else:
+        say("  skipped: no Glimmer GGUF found in start-glimmer.sh (pass --glimmer-model PATH)")
+    say("")
+    say(f"2/3 Wide checks: timing the engine on port {PORT} reading 1 to 128 new tokens at once (a few minutes; waits while Hermes is busy)")
+    wide = run([py, str(d / "wide_check.py"), "--url", f"http://127.0.0.1:{PORT}", "--out", str(ROOT / "ideas-wide-results.md")], cwd=str(ROOT))
+    if (ROOT / "ideas-wide-results.md").exists():
+        parts.append(ROOT / "ideas-wide-results.md")
+    say("")
+    say("3/3 Copy drafting: replaying Hermes' saved jobs (~/.hermes) through a simulated copy drafter")
+    cmd = [py, str(d / "copy_probe.py"), "--url", f"http://127.0.0.1:{PORT}", "--out", str(ROOT / "ideas-copy-results.md")]
+    if (ROOT / "widecheck.json").exists():
+        cmd += ["--cost-file", str(ROOT / "widecheck.json")]
+    for p_ in (args.hermes_dir or []):
+        cmd += ["--path", p_]
+    rc, _ = run(cmd, cwd=str(ROOT))
+    if rc:
+        say("  If Hermes runs on another computer (the micro PC), run the same test there against this engine:")
+        say("    curl -fsSLO https://raw.githubusercontent.com/ethanbanker/duo-engine/main/ideas/copy_probe.py")
+        say(f"    python3 copy_probe.py --url http://<this desktop's address>:{PORT}")
+        say("  and send me the ideas-copy-results.md it writes.")
+    if (ROOT / "ideas-copy-results.md").exists():
+        parts.append(ROOT / "ideas-copy-results.md")
+    out.write_text("\n\n".join(p_.read_text() for p_ in parts))
+    say("")
+    say(f"All three in {out.name}. Send me that file.")
+
+
+COPY_FLAGS = r"\s--spec-ngram-mod-n-(match|max|min)\s+\d+"
+
+
+def cmd_copy_draft(args):
+    """copy drafting in front of DFlash-2 in start-glimmer.sh (llama.cpp's ngram-mod drafts by copying from the context;
+    DFlash-2 drafts whenever it finds no match). off puts start-glimmer.sh back as it was."""
+    sg = ROOT / "start-glimmer.sh"
+    if not sg.exists():
+        die("no start-glimmer.sh yet: run ./install.sh glimmer-tune first")
+    lines = sg.read_text().splitlines()
+    at = next((i for i, l in enumerate(lines) if l.startswith("exec ")), None)
+    if at is None:
+        die("start-glimmer.sh has no exec line")
+    line = re.sub(COPY_FLAGS, "", lines[at])
+    line = re.sub(r"--spec-type\s+ngram-mod,", "--spec-type ", line)
+    if args.state == "on":
+        if not re.search(r"--spec-type\s+draft-dflash", line):
+            die("start-glimmer.sh doesn't use the DFlash-2 drafter (--spec-type draft-dflash), so there is nothing to put copy drafting in front of")
+        m, mx, mn = args.match, args.max, args.min
+        line = re.sub(r"--spec-type\s+draft-dflash", f"--spec-type ngram-mod,draft-dflash --spec-ngram-mod-n-match {m} "
+                      f"--spec-ngram-mod-n-max {mx} --spec-ngram-mod-n-min {mn}", line, count=1)
+        say(f"start-glimmer.sh: copy drafting on (a match of {m} tokens drafts {mn} to {mx} copied tokens; DFlash-2 otherwise)")
+    else:
+        say("start-glimmer.sh: copy drafting off, DFlash-2 alone as before")
+    lines[at] = line
+    sg.write_text("\n".join(lines) + "\n")
+    restart_engine()
+
+
 def cmd_prompt_diff(args):
     """have the engine log where a new request's prompt first differs from the one it holds (llama.cpp's
     LLAMA_SERVER_SLOTS_DEBUG), so ./install.sh live can show what changes between an agent's jobs. off takes it out:
@@ -4564,6 +4633,7 @@ def main():
     ap.add_argument("--timing-only", action="store_true", help="glimmer-tune: only time each card's part of a written token")
     ap.add_argument("--kernels", nargs=2, type=int, metavar=("ONE", "CHECKS"), help="kernel-turns: test these 1080 Ti options instead of kernel-bench's choice")
     ap.add_argument("--tensor", action="store_true", help="glimmer-tune: also try tensor parallelism (slower on the 7800 XT + 1080 Ti on Dec 20)")
+    ap.add_argument("--hermes-dir", action="append", help="ideas: where Hermes keeps its saved jobs (default ~/.hermes)")
     ap.add_argument("--qwen-draft", help="Qwen4-35B-A3B DFlash-2 draft GGUF you already have")
     ap.add_argument("--gaming-model", help="small model for gaming mode: an Ollama name (default qwen3.5:9b) or a .gguf path")
     ap.add_argument("--side-quant", help="quant to download for the side card (default Q4_K_M, Q8_0 on 8 GB cards)")
@@ -4583,6 +4653,12 @@ def main():
     pd.add_argument("state", choices=["on", "off"])
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
+    sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
+    cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off), idea 1's live test")
+    cdp.add_argument("state", choices=["on", "off"])
+    cdp.add_argument("--match", type=int, default=8)
+    cdp.add_argument("--max", type=int, default=16)
+    cdp.add_argument("--min", type=int, default=4)
     sub.add_parser("use-glimmer", help="make start-engine.sh (Hermes' engine) run Glimmer; the Qwen script is kept")
     sub.add_parser("use-qwen", help="make start-engine.sh run Qwen again")
     sub.add_parser("two-workers", help="two Glimmer workers at once (-np 2, one shared context pool) against one at a time")
@@ -4601,7 +4677,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -4655,6 +4731,10 @@ def main():
         cmd_checkpoints(args)
     elif args.cmd == "prompt-diff":
         cmd_prompt_diff(args)
+    elif args.cmd == "ideas":
+        cmd_ideas(args)
+    elif args.cmd == "copy-draft":
+        cmd_copy_draft(args)
     elif args.cmd == "cache-reuse":
         cmd_cache_reuse(args)
     elif args.cmd == "live":

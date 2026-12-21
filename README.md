@@ -129,6 +129,10 @@ Turns are compared with the model's thinking held at a fixed length, because a d
 
 ---
 
+## New ideas under test
+
+[ideas/README.md](ideas/README.md) lists five ideas for a bigger jump on these cards, which ones are already known, and the test that proves or kills each. `./install.sh ideas` runs the cheap ones (read-only), and `./install.sh copy-draft on` tries copy drafting on live Hermes jobs.
+
 ## Using it with Hermes
 
 [`docs/HERMES-SETUP.md`](docs/HERMES-SETUP.md) is written for the Hermes agent to read and act on: start commands for normal and gaming mode, the systemd units, the config keys, rules for the orchestrator and workers, and what makes local turns slow. [`docs/HERMES-TASK-TEST.md`](docs/HERMES-TASK-TEST.md) has Hermes run the same real tasks on two models and compare them.
