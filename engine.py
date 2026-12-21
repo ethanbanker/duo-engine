@@ -4615,6 +4615,7 @@ def cmd_copy_draft(args):
         line = re.sub(r"--spec-type\s+draft-dflash", f"--spec-type ngram-mod,draft-dflash --spec-ngram-mod-n-match {m} "
                       f"--spec-ngram-mod-n-max {mx} --spec-ngram-mod-n-min {mn}", line, count=1)
         say(f"start-glimmer.sh: copy drafting on (a match of {m} tokens drafts {mn} to {mx} copied tokens; DFlash-2 otherwise)")
+        say("  Careful: on Dec 21 this cut how much of each new Hermes job's prompt the engine could reuse (16K of 24K). Turn it off if live shows COLD reads.")
     else:
         say("start-glimmer.sh: copy drafting off, DFlash-2 alone as before")
     lines[at] = line
@@ -4736,7 +4737,7 @@ def main():
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
     sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
     sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
-    cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off), idea 1's live test")
+    cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off). On Dec 21 it broke prompt reuse for new Hermes jobs: keep it off")
     cdp.add_argument("state", choices=["on", "off"])
     cdp.add_argument("--match", type=int, default=8)
     cdp.add_argument("--max", type=int, default=16)
