@@ -513,7 +513,7 @@ def find_local_gguf(work, quant):
     return None
 
 
-def get_model(args, work):
+def get_model(args, work, look_local=True):
     if args.ollama:
         p = ollama_blob(args.ollama)
         say(f"  using Ollama's copy of {args.ollama}: {p}")
@@ -523,7 +523,7 @@ def get_model(args, work):
         if not p.is_file():
             die(f"model not found: {p}")
         return p
-    p = find_local_gguf(work, args.quant)
+    p = find_local_gguf(work, args.quant) if look_local else None
     if p:
         say(f"  found {p}")
         return p
@@ -4690,8 +4690,19 @@ MOE_FREQ = 16  # the Vulkan timer prints every 16 graphs
 MOE_QUANT = "UD-Q4_K_XL"  # the quant the Dec 18 52.6 tok/s came from
 
 
+def is_moe_model(p):
+    """a whole mixture-of-experts model, not a drafter (DFlash-2 / MTP drafts share the model's name)"""
+    if re.search(r"dflash|draft|mtp|mmproj", p.name, re.I):
+        return False
+    try:
+        tb = gguf_tensor_bytes(p)
+    except (OSError, ValueError, struct.error):
+        return False
+    return bool(tb.get("@expert_count")) and any("_exps" in k for k in tb)
+
+
 def find_moe_model(args, work):
-    """Qwen4-35B-A3B: --model, else one already on disk, else downloaded after asking (the quant the Dec 18 results used)"""
+    """Qwen4-35B-A3B: --model, else a copy already on disk, else downloaded (it asks once, Enter says yes)"""
     if args.model:
         m = Path(args.model).expanduser()
         if not m.is_file():
@@ -4699,12 +4710,22 @@ def find_moe_model(args, work):
         return m
     if "--quant" not in sys.argv:
         args.quant = MOE_QUANT
-    p = find_local_gguf(work, args.quant)
-    if p:
-        say(f"  found {p}")
-        return p
-    say("  Qwen4-35B-A3B isn't on disk. It's needed for this test.")
-    return get_model(args, work)
+    roots = [work / "models", Path.home() / "models", Path.home() / ".cache" / "huggingface"]
+    for r in roots:
+        if not r.is_dir():
+            continue
+        for p in sorted(r.rglob(f"*Qwen4-35B-A3B*{args.quant}*.gguf")):
+            if re.search(r"-0000[2-9]-of-", p.name):
+                continue
+            m = re.match(r"(.*)-\d{5}-of-(\d{5})\.gguf$", p.name)
+            parts = sorted(p.parent.glob(f"{m.group(1)}-*-of-{m.group(2)}.gguf")) if m else [p]
+            if m and len(parts) != int(m.group(2)):
+                continue  # a download that stopped partway: get_model resumes it
+            if is_moe_model(p):
+                say(f"  found {p}")
+                return p
+    say(f"  Qwen4-35B-A3B {args.quant} isn't on disk, so it downloads now from {args.hf_repo}.")
+    return get_model(args, work, look_local=False)
 
 
 def moe_layout(tb):
