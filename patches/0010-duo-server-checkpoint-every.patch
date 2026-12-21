@@ -1,0 +1,63 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c7ce06aee..ad650f8a3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1190,6 +1190,12 @@ private:
+     std::vector<server_slot> slots;
+ 
+     int trace = 0;        // env: LLAMA_TRACE
++    // duo engine: DUO_CKPT_EVERY=N also makes a context checkpoint every N prompt tokens, not only at user messages.
++    // A model with sliding-window attention can reuse a held prompt only up to a checkpoint, so when an agent's long
++    // system prompt changes somewhere in the middle, the part before the change is reused instead of read again.
++    int duo_ckpt_every = [] { const char * e = getenv("DUO_CKPT_EVERY"); return e ? std::max(0, atoi(e)) : 0; }();
++    bool duo_ckpt_at(int32_t n) const { return duo_ckpt_every > 0 && n > 0 && n % duo_ckpt_every == 0; }
++
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+ 
+@@ -3019,6 +3025,10 @@ private:
+ 
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
++        if (duo_ckpt_every > 0) {
++            SLT_INF(slot, "duo checkpoint: %d of %d at %" PRId64 " tokens, %.1f MiB\n",
++                    (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++        }
+         SLT_TRC(slot,
+                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+@@ -4518,6 +4528,7 @@ private:
+                                 }
+ 
+                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
++                                const int32_t duo_n_match = n_past;
+ 
+                                 if (reuse.ckpt) {
+                                     const auto & cur = *reuse.ckpt;
+@@ -4546,6 +4557,8 @@ private:
+ 
+                                 pos_next = reuse.pos_next;
+                                 n_past   = reuse.n_past;
++
++                                SLT_INF(slot, "duo reuse: the new prompt matches the held one for %d tokens, %d reused\n", duo_n_match, n_past);
+                             }
+ 
+                             {
+@@ -4760,7 +4773,7 @@ private:
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && (spans.is_user_start(slot.prompt.n_tokens()) || duo_ckpt_at(slot.prompt.n_tokens()))) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -4798,7 +4811,7 @@ private:
+ 
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+ 
+-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
++                    const bool is_user_start = spans.is_user_start(n_tokens_start) || duo_ckpt_at(n_tokens_start);
+                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+ 
+                     // entire prompt has been processed

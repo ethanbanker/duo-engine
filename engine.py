@@ -4362,6 +4362,7 @@ LIVE_RE = {
     "gen": re.compile(r"task (\d+) \| +eval time = +([\d.]+) ms / +(\d+) tokens"),
     "draft": re.compile(r"task (\d+) \| draft acceptance = [\d.]+ \( *(\d+) accepted / +(\d+) generated\), mean len = +([\d.]+)"),
     "stop": re.compile(r"task (\d+) \| stop processing: n_tokens = (\d+)"),
+    "ckpt": re.compile(r"task (\d+) \| duo checkpoint: \d+ of \d+ at \d+ tokens, ([\d.]+) MiB"),
 }
 
 
@@ -4378,6 +4379,8 @@ def live_row(t):
         flags.append("LONG OUTPUT")
     if t.get("queued"):
         flags.append("WAITED")
+    if t.get("ckpts"):
+        flags.append(f"{t['ckpts']} restart point{'s' if t['ckpts'] > 1 else ''} saved, {t['ckpt_mib']:.0f} MiB each")
     return (f"{t.get('when', '?'):>8}  prompt {new + reused:>7,} ({reused:>7,} reused, {new:>6,} new)  read {rs:6.1f} s  "
             f"wrote {gen:>6,} in {ws:6.1f} s ({gen / ws if ws else 0:5.1f} tok/s"
             + (f", {t['mean_len']:.2f} kept/check" if t.get("mean_len") else "") + f")  total {rs + ws:6.1f} s  " + " ".join(flags))
@@ -4401,6 +4404,9 @@ def cmd_live(args):
                 when = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             except ValueError:
                 when = None
+            rm = re.search(r"duo reuse: the new prompt matches the held one for (\d+) tokens, (\d+) reused", line)
+            if rm:
+                print(f"  new request matches the held prompt for its first {int(rm.group(1)):,} tokens", flush=True)
             dm = re.search(r"\| task -?\d+ \| (old|new): \.\.\. (.*)$", line)
             if dm:
                 print(f"  prompt differs here, {'held  ' if dm.group(1) == 'old' else 'new   '}: ...{dm.group(2)[:220]}", flush=True)
@@ -4420,6 +4426,9 @@ def cmd_live(args):
                     t["gen_ms"], t["gen_n"] = float(m.group(2)), int(m.group(3))
                 elif kind == "draft":
                     t["mean_len"] = float(m.group(4))
+                elif kind == "ckpt":
+                    t["ckpts"] = t.get("ckpts", 0) + 1
+                    t["ckpt_mib"] = float(m.group(2))
                 elif kind == "stop":
                     t["n_ctx"] = int(m.group(2))
                     # an agent sends its next turn the moment a tool returns, so right after the last request isn't
@@ -4480,6 +4489,39 @@ def cmd_prompt_diff(args):
     restart_engine()
 
 
+def cmd_checkpoints(args):
+    """DUO_CKPT_EVERY (patch 0010) in start-glimmer.sh: a restart point every N prompt tokens, so a new job whose prompt
+    changes partway through reuses everything before the last restart point ahead of the change. 0 takes it out"""
+    sg = ROOT / "start-glimmer.sh"
+    if not sg.exists():
+        die("no start-glimmer.sh yet: run ./install.sh glimmer-tune first")
+    n = args.n
+    if n and n < 256:
+        die("give 0 (off) or a step of 256 tokens or more, such as 2048")
+    if n:
+        work = Path(args.work).expanduser().resolve()
+        sysinfo = detect_system()
+        say("\n[checkpoints] building the engine with patch 0010 (only the server is rebuilt)")
+        build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    lines = [l for l in sg.read_text().splitlines() if not l.startswith("export DUO_CKPT_EVERY=")]
+    at = next((i for i, l in enumerate(lines) if l.startswith("exec ")), None)
+    if at is None:
+        die("start-glimmer.sh has no exec line")
+    line = re.sub(r"\s--checkpoint-min-step\s+\d+", "", lines[at])
+    line = re.sub(r"\s(--ctx-checkpoints|-ctxcp|--swa-checkpoints)\s+\d+", "", line)
+    if n:
+        # checkpoints closer than --checkpoint-min-step are thinned out, so it is half the step; 64 keep a long chat's
+        line = line.replace(" --host ", f" --ctx-checkpoints 64 --checkpoint-min-step {n // 2} --host ", 1)
+        lines[at] = line
+        lines[at:at] = [f"export DUO_CKPT_EVERY={n}"]
+        say(f"start-glimmer.sh: a restart point every {n} prompt tokens (up to 64 kept)")
+    else:
+        lines[at] = line.replace(" --host ", " --ctx-checkpoints 32 --host ", 1)
+        say("start-glimmer.sh: restart points only at user messages again")
+    sg.write_text("\n".join(lines) + "\n")
+    restart_engine()
+
+
 def cmd_rebuild(args):
     """build the engine again with the current patches, without the benchmark"""
     work = Path(args.work).expanduser().resolve()
@@ -4532,6 +4574,8 @@ def main():
     sub.add_parser("kernel-bench", help="how fast each card's kernels read each weight type, against its memory speed")
     lv = sub.add_parser("live", help="every request the engine serves, from its journal: reused, read, written, speed (Ctrl+C to stop)")
     lv.add_argument("--since", help='show past requests instead of following, e.g. --since "2 hours ago"')
+    ck = sub.add_parser("checkpoints", help="a restart point every N prompt tokens (patch 0010), so a new job reuses its prompt up to a change; 0 = off")
+    ck.add_argument("n", type=int, help="step in tokens, e.g. 2048; 0 takes it out")
     pd = sub.add_parser("prompt-diff", help="log where each new prompt first differs from the one the engine holds (on/off)")
     pd.add_argument("state", choices=["on", "off"])
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
@@ -4560,6 +4604,9 @@ def main():
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
         i = argv.index("kernel-set")
         argv = argv[:i] + argv[i + 3:] + argv[i:i + 3]
+    if "checkpoints" in argv:  # one number of its own
+        i = argv.index("checkpoints")
+        argv = argv[:i] + argv[i + 2:] + argv[i:i + 2]
     if "prompt-diff" in argv:  # one word of its own
         i = argv.index("prompt-diff")
         argv = argv[:i] + argv[i + 2:] + argv[i:i + 2]
@@ -4601,6 +4648,8 @@ def main():
         cmd_kernel_set(args)
     elif args.cmd == "two-workers":
         cmd_two_workers(args)
+    elif args.cmd == "checkpoints":
+        cmd_checkpoints(args)
     elif args.cmd == "prompt-diff":
         cmd_prompt_diff(args)
     elif args.cmd == "cache-reuse":
