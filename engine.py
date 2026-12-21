@@ -4385,8 +4385,8 @@ def cmd_live(args):
     cmd = ["journalctl", "--user", "-u", unit, "-o", "short-iso-precise", "--no-pager"]
     cmd += ["--since", args.since] if args.since else ["-f", "-n", "0"]
     say(f"Requests served by {unit}" + (f" since {args.since}" if args.since else " from now on (Ctrl+C to stop)") + ":")
-    say("  WAITED = started the moment the one before it ended, so it likely queued behind it")
-    tasks, last_end = {}, None
+    say("  WAITED = a different chat that started the moment the request before it ended, so it likely queued behind it")
+    tasks, last_end, last_ctx = {}, None, 0
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
         for line in p.stdout:
@@ -4403,7 +4403,7 @@ def cmd_live(args):
                 t = tasks.setdefault(m.group(1), {})
                 if kind == "start":
                     t["when"] = when.strftime("%H:%M:%S") if when else "?"
-                    t["queued"] = bool(when and last_end and (when - last_end).total_seconds() < 1.0)
+                    t["right_after"] = bool(when and last_end and (when - last_end).total_seconds() < 1.0)
                 elif kind == "prompt":
                     t["prompt_ms"], t["prompt_n"] = float(m.group(2)), int(m.group(3))
                 elif kind == "gen":
@@ -4412,7 +4412,12 @@ def cmd_live(args):
                     t["mean_len"] = float(m.group(4))
                 elif kind == "stop":
                     t["n_ctx"] = int(m.group(2))
+                    # an agent sends its next turn the moment a tool returns, so right after the last request isn't
+                    # waiting when it carries on the same chat; it is when it starts another (little reused)
+                    reused = t["n_ctx"] - t.get("gen_n", 0) - t.get("prompt_n", 0)
+                    t["queued"] = t.get("right_after") and reused < 0.5 * (last_ctx or 1)
                     if "gen_n" in t:
+                        last_ctx = t["n_ctx"]
                         print(live_row(t), flush=True)
                         last_end = when
                         tasks.pop(m.group(1), None)
