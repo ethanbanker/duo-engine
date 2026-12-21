@@ -4547,7 +4547,7 @@ AGENT_TASK = ("The tests in test_calc.py fail. Find and fix the bugs in calc.py 
 
 def agent_task(url, extra=None, max_steps=8):
     """a small coding loop with real tool calls: the model reads, fixes and tests a file; the tests run in a temporary
-    folder with python -I and a 20 s limit. Counts model calls, broken tool calls and the whole time"""
+    folder (python -E -s: -I also drops the script's own folder, so `from calc import` failed in every Dec 21 run) and a 20 s limit. Counts model calls, broken tool calls and the whole time"""
     import tempfile
     files = dict(AGENT_FILES)
     msgs = [{"role": "system", "content": "You are a coding agent. Use the tools to work; keep answers short."},
@@ -4555,19 +4555,22 @@ def agent_task(url, extra=None, max_steps=8):
     t0 = time.time()
     steps = bad = written = 0
     passed = False
+    trace = []  # what each step did, so a failed run says why
     for _ in range(max_steps):
         body = {"model": "local", "messages": msgs, "tools": AGENT_TOOLS, "temperature": 0, "max_tokens": 3072}
         body.update(extra or {})
         try:
             r = post(url + "/v1/chat/completions", body)
         except Exception as e:
-            return {"ok": False, "error": str(e)[:200], "steps": steps, "seconds": round(time.time() - t0, 1)}
+            return {"ok": False, "error": str(e)[:300], "steps": steps, "seconds": round(time.time() - t0, 1), "trace": trace}
         steps += 1
         written += (r.get("usage") or {}).get("completion_tokens") or 0
         msg = (r.get("choices") or [{}])[0].get("message") or {}
         calls = msg.get("tool_calls") or []
         msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls} if calls else
                     {"role": "assistant", "content": msg.get("content") or ""})
+        trace.append({"step": steps, "finish": (r.get("choices") or [{}])[0].get("finish_reason"),
+                      "calls": [(c.get("function") or {}).get("name") for c in calls], "said": (msg.get("content") or "")[:160]})
         if not calls:
             if passed and "DONE" in (msg.get("content") or "").upper():
                 break
@@ -4595,7 +4598,7 @@ def agent_task(url, extra=None, max_steps=8):
                         for k, v in files.items():
                             Path(d, k).write_text(v)
                         try:
-                            p = subprocess.run([sys.executable or "python3", "-I", "test_calc.py"], cwd=d, capture_output=True,
+                            p = subprocess.run([sys.executable or "python3", "-E", "-s", "test_calc.py"], cwd=d, capture_output=True,
                                                text=True, timeout=20)
                             out = (p.stdout + p.stderr)[-1500:] or "(no output)"
                             passed = p.returncode == 0 and "all tests pass" in p.stdout
@@ -4605,7 +4608,9 @@ def agent_task(url, extra=None, max_steps=8):
                     bad += 1
                     out = f"error: no tool named {name}"
             msgs.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": out})
-    return {"ok": passed, "steps": steps, "bad_calls": bad, "seconds": round(time.time() - t0, 1), "written": written}
+            trace[-1].setdefault("results", []).append(str(out)[:160])
+    return {"ok": passed, "steps": steps, "bad_calls": bad, "seconds": round(time.time() - t0, 1), "written": written,
+            "trace": trace}
 
 
 SPEC_FLAGS = ("--spec-type", "-md", "--model-draft", "--spec-draft-model", "--spec-draft-n-max", "--spec-draft-n-min",
@@ -4766,6 +4771,246 @@ def cmd_glimmer_baseline(args):
     out.write_text("\n".join(L) + "\n")
     say("\n" + "\n".join(L))
     say(f"\nWrote {out.name}. Send me that file.")
+
+
+# ---- check-cost: what a drafter check of n positions costs on each card, and patch 0014's wider mat-vec on the Radeon ----
+
+# ggml type ids (ggml.h) for the names test-backend-ops uses
+GGML_TYPE_NAMES = {0: "f32", 1: "f16", 2: "q4_0", 3: "q4_1", 6: "q5_0", 7: "q5_1", 8: "q8_0", 9: "q8_1", 10: "q2_K",
+                   11: "q3_K", 12: "q4_K", 13: "q5_K", 14: "q6_K", 15: "q8_K", 16: "iq2_xxs", 17: "iq2_xs", 18: "iq3_xxs",
+                   19: "iq1_s", 20: "iq4_nl", 21: "iq3_s", 22: "iq2_s", 23: "iq4_xs", 29: "iq1_m", 30: "bf16", 39: "mxfp4"}
+
+
+def gguf_tensors(path):
+    """(name, type name, dims) of every tensor in a GGUF file, read from its header only"""
+    with open(path, "rb") as f:
+        def rd(fmt):
+            n = struct.calcsize(fmt)
+            return struct.unpack("<" + fmt, f.read(n))
+        def rstr():
+            (n,) = rd("Q")
+            return f.read(n).decode("utf-8", "replace")
+        scalar = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+        def skip(t):
+            if t in scalar:
+                f.seek(struct.calcsize(scalar[t]), 1)
+            elif t == 8:
+                (n,) = rd("Q")
+                f.seek(n, 1)
+            elif t == 9:
+                (et,) = rd("I")
+                (n,) = rd("Q")
+                if et in scalar:
+                    f.seek(struct.calcsize(scalar[et]) * n, 1)
+                else:
+                    for _ in range(n):
+                        skip(et)
+            else:
+                raise ValueError(f"unknown GGUF value type {t}")
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        (ver,) = rd("I")
+        nt, nkv = rd("QQ")
+        for _ in range(nkv):
+            rstr()
+            (t,) = rd("I")
+            skip(t)
+        out = []
+        for _ in range(nt):
+            name = rstr()
+            (nd,) = rd("I")
+            dims = rd("Q" * nd)
+            (t,) = rd("I")
+            rd("Q")
+            out.append((name, GGML_TYPE_NAMES.get(t, f"type{t}"), list(dims)))
+        return out
+
+
+def matmul_shapes(path):
+    """{(type, rows, cols): count} of the weights one token's pass multiplies by (2-D layer weights and the output head)"""
+    shapes = {}
+    names = set()
+    ts = gguf_tensors(path)
+    for name, t, dims in ts:
+        names.add(name)
+    for name, t, dims in ts:
+        if len(dims) != 2 or t in ("f32",):
+            continue
+        if not (name.startswith("blk.") or name == "output.weight"):
+            continue
+        k, m = dims[0], dims[1]
+        shapes[(t, m, k)] = shapes.get((t, m, k), 0) + 1
+    if "output.weight" not in names:
+        for name, t, dims in ts:
+            if name == "token_embd.weight" and len(dims) == 2:
+                shapes[(t, dims[1], dims[0])] = shapes.get((t, dims[1], dims[0]), 0) + 1
+    return shapes
+
+
+
+def perf_rows(out):
+    """{(type, m, n, k): us} from test-backend-ops perf output, the fastest run of each shape"""
+    best = {}
+    for t, m, n, k, us in re.findall(r"MUL_MAT\(type_a=(\w+),type_b=f32,m=(\d+),n=(\d+),k=(\d+),[^)]*\):\s+\d+ runs -\s+([\d.]+) us/run", out):
+        key = (t, int(m), int(n), int(k))
+        if key not in best or float(us) < best[key]:
+            best[key] = float(us)
+    return best
+
+
+def cmd_check_cost(args):
+    """why a drafter check costs twice a written token, and whether the Radeon can check 9-16 positions in one read
+    of the weights (patch 0014, DUO_VK_MMV_COLS=16). Times every weight shape Glimmer multiplies by, at 1-16
+    positions, on each card; checks the wide kernel against the CPU; then runs Glimmer with drafting 4, 6, 8 and 12."""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    nvcc = find_nvcc() if cfg.get("cuda") else None
+    benv = dict(env)
+    if nvcc:
+        benv["PATH"] = str(Path(nvcc[0]).parent) + os.pathsep + benv.get("PATH", "")
+    tb = test_ops(work, bld, benv, args.jobs, logs)
+    # the kernel test reads the model's shapes from DUO_MMV_SHAPES (patch 0014): make sure this build has that
+    say("\n  bringing the kernel test up to date")
+    rc, _ = run(["cmake", "--build", bld, "-j", str(args.jobs), "--target", "test-backend-ops"], env=benv, log=logs / "build-tests.log")
+    if rc != 0:
+        die(f"couldn't build test-backend-ops, see {logs / 'build-tests.log'}")
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    shapes = matmul_shapes(gmodel)
+    if not shapes:
+        die(f"couldn't read the weight shapes from {gmodel}")
+    say(f"\n[check-cost] {gmodel.name}: {sum(shapes.values())} weights in {len(shapes)} shapes")
+    for (t, m, k), c in sorted(shapes.items(), key=lambda x: -x[1]):
+        say(f"     {c:4d} x {t:6s} {m} x {k}")
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    if not amd:
+        die("the Radeon isn't visible to the engine")
+    spec = ",".join(f"{t}:{m}:{k}" for (t, m, k) in shapes)
+    tnames = sorted({t for (t, _, _) in shapes})
+    ms = sorted({m for (_, m, _) in shapes})
+    ks = sorted({k for (_, _, k) in shapes})
+    pat_for = lambda ns: (f"type_a=({'|'.join(tnames)}),type_b=f32,m=({'|'.join(map(str, ms))}),n=({'|'.join(map(str, ns))}),"
+                          f"k=({'|'.join(map(str, ks))}),bs=\\[1,1\\],nr=\\[1,1\\]")
+    kenv = kernel_env(work)
+    all_n = list(range(1, 17))
+
+    # 1. the wide kernel against the CPU, at the sizes that change paths
+    say("\n[check-cost] patch 0014 on the Radeon against the CPU (9-16 positions now go to the one-read kernel)")
+    cns = [1, 5, 8, 9, 12, 16]
+    cenv = dict(env, **kenv, DUO_MMV_SHAPES=spec, DUO_MMV_NS=",".join(map(str, cns)), DUO_VK_MMV_COLS="16")
+    rc, out = run([tb, "test", "-o", "MUL_MAT", "-b", amd["id"], "-p", pat_for(cns)], env=cenv, capture=True)
+    (logs / "check-cost-correct.log").write_text(out)
+    n_ok = len(re.findall(r"MUL_MAT\(.*\):\s.*OK", out))
+    n_bad = len(re.findall(r"MUL_MAT\(.*\):\s.*FAIL", out))
+    wide_ok = n_ok > 0 and n_bad == 0
+    say(f"     {n_ok} shapes match the CPU, {n_bad} don't" + ("" if wide_ok else f": the wide kernel stays off. See {logs / 'check-cost-correct.log'}"))
+
+    # 2. time every shape at 1-16 positions: stock, wide, and wide with fewer q4_K rows per workgroup
+    variants = [("stock", "llama.cpp's kernels (one-read up to 8 positions)", {}, all_n)]
+    if wide_ok:
+        variants += [("wide", "patch 0014: one read for up to 16 positions", {"DUO_VK_MMV_COLS": "16"}, all_n[8:]),
+                     ("wide-rows1", "wide, 1 q4_K row per workgroup", {"DUO_VK_MMV_COLS": "16", "DUO_VK_Q4K_ROWSN": "1"}, all_n[1:]),
+                     ("wide-rows4", "wide, 4 q4_K rows per workgroup", {"DUO_VK_MMV_COLS": "16", "DUO_VK_Q4K_ROWSN": "4"}, all_n[1:]),
+                     ("wide-q6dot", "wide, q6_K on the integer dot path too", {"DUO_VK_MMV_COLS": "16", "DUO_VK_MMVQ_Q6": "1"}, all_n[1:])]
+    cards = [(amd, "amd", "7800 XT", variants)]
+    if nv_cuda:
+        cards.append((nv_cuda, "nvidia", "1080 Ti", [("stock", "the engine's 1080 Ti kernels", {}, all_n)]))
+    table = {}  # (card, variant) -> {n: ms for the whole model}
+    raw = []
+    for dev, kind, label, vs in cards:
+        for vname, vdesc, venv, ns in vs:
+            say(f"\n[check-cost] {label}, {vdesc}: every shape at {ns[0]}-{ns[-1]} positions")
+            e = dict(env, **kenv, **venv, DUO_MMV_SHAPES=spec, DUO_MMV_NS=",".join(map(str, ns)))
+            rc, out = run([tb, "perf", "-o", "MUL_MAT", "-b", dev["id"], "-p", pat_for(ns)], env=e, capture=True)
+            (logs / f"check-cost-{kind}-{vname}.log").write_text(out)
+            best = perf_rows(out)
+            per_n = {}
+            for n in ns:
+                tot, miss = 0.0, 0
+                for (t, m, k), c in shapes.items():
+                    us = best.get((t, m, n, k))
+                    if us is None:
+                        miss += 1
+                        continue
+                    tot += c * us
+                    raw.append({"card": label, "variant": vname, "type": t, "m": m, "k": k, "n": n, "us": us})
+                if miss == 0:
+                    per_n[n] = round(tot / 1000, 2)
+            table[(label, vname)] = per_n
+            if per_n:
+                one = per_n.get(1) or table.get((label, "stock"), {}).get(1)
+                say("     " + "  ".join(f"n{n} {v} ms" + (f" ({v / one:.2f}x)" if one else "") for n, v in per_n.items()))
+            else:
+                say(f"     no results; see {logs / f'check-cost-{kind}-{vname}.log'}")
+
+    # 3. the whole engine: drafting 4 (now), 6, 8 and 12 ahead, with and without the wide kernel
+    genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    base = set_opt(cur["argv"], "-lv", "4")
+    plan = [("d4", "drafting 4 (start-glimmer.sh now)", base, {}),
+            ("d6", "drafting 6", set_opt(base, "--spec-draft-n-max", "6"), {}),
+            ("d8", "drafting 8, stock kernels", set_opt(base, "--spec-draft-n-max", "8"), {})]
+    if wide_ok:
+        plan += [("d8-wide", "drafting 8, patch 0014 on the Radeon", set_opt(base, "--spec-draft-n-max", "8"), {"DUO_VK_MMV_COLS": "16"}),
+                 ("d12-wide", "drafting 12, patch 0014 on the Radeon", set_opt(base, "--spec-draft-n-max", "12"), {"DUO_VK_MMV_COLS": "16"})]
+    rows = []
+    for name, desc, argv, venv in ([] if args.kernels_only else plan):
+        r = quick_probe(name, desc, argv, dict(genv, **venv), bin_dir, gmodel, logs, args.scale, amd["id"], extra=gextra,
+                        prefix="cost", while_up=lambda: card_mem(main_nv["uuid"] if main_nv else None))
+        if r.get("ok"):
+            try:
+                with Server(bin_dir, gmodel, argv, dict(genv, **venv), logs / f"cost-{name}-agent.log") as s_:
+                    r["tools"] = tool_call_check(s_.url, gextra)
+                    r["agent"] = agent_task(s_.url, gextra)
+            except Exception as e:
+                r["agent_error"] = str(e)[-300:]
+            txt = (logs / f"cost-{name}.log").read_text(errors="replace")
+            r["mean_len"] = mean_len(txt)
+            r["gap"] = gap_timing(txt)
+            th = (r.get("think") or {}).get("tps")
+            if th and r["mean_len"]:
+                r["check_ms"] = round(1000 * r["mean_len"] / th, 1)
+            say(f"     kept per check {r['mean_len']}; one check about {r.get('check_ms')} ms")
+        rows.append(r)
+
+    (work / "check-cost.json").write_text(json.dumps({"shapes": [[t, m, k, c] for (t, m, k), c in shapes.items()],
+                                                      "table": {f"{a}|{b}": v for (a, b), v in table.items()},
+                                                      "raw": raw, "rows": rows, "wide_ok": wide_ok}, indent=1, default=str))
+    L = ["# What a drafter check costs", "", f"Model: {gmodel.name}, {sum(shapes.values())} weights. Each row is every weight "
+         "multiplied once, at n positions, on one card as if it held the whole model (ms), and how that compares to one "
+         "position. A check of 4 drafted tokens is 5 positions.", "",
+         "| card, kernels | " + " | ".join(f"n={n}" for n in all_n) + " |", "|---|" + "---|" * len(all_n)]
+    for (label, vname), per_n in table.items():
+        one = per_n.get(1) or table.get((label, "stock"), {}).get(1)
+        L.append(f"| {label}, {vname} | " + " | ".join((f"{per_n[n]} ({per_n[n] / one:.2f}x)" if one else str(per_n[n])) if n in per_n else ""
+                                                   for n in all_n) + " |")
+    L += ["", f"Patch 0014 against the CPU: {n_ok} shapes match, {n_bad} don't.", ""]
+    if rows:
+        L += ["## Glimmer, both cards, thinking on", "", "| setting | tok/s (thinking) | tok/s (JSON) | kept per check | one check | tool calls | coding task |",
+              "|---|---|---|---|---|---|---|"]
+        for r in rows:
+            if not r.get("ok"):
+                L.append(f"| {r['desc']} | failed: {str(r.get('error', ''))[:80]} | | | | | |")
+                continue
+            L.append(f"| {r['desc']} | {(r.get('think') or {}).get('tps')} | {(r.get('json') or {}).get('tps')} | {r.get('mean_len')} | "
+                     f"{r.get('check_ms')} ms | {(r.get('tools') or {}).get('score', '-')}/{(r.get('tools') or {}).get('of', '-')} | "
+                     + (f"{r['agent'].get('seconds')} s, {'passed' if r['agent'].get('ok') else 'failed'} in {r['agent'].get('steps')} steps"
+                        if r.get("agent") else str(r.get("agent_error", ""))[:60]) + " |")
+    out = ROOT / "check-cost-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
 
 
 GIANT_PAIRS = {
@@ -5363,6 +5608,8 @@ def main():
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
+    ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patch 0014's one-read kernel for 9-16 on the Radeon, then Glimmer drafting 4/6/8/12")
+    ccp.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
     sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
     sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
     cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off). On Dec 21 it broke prompt reuse for new Hermes jobs: keep it off")
@@ -5388,7 +5635,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -5446,6 +5693,8 @@ def main():
         cmd_moe_time(args)
     elif args.cmd == "glimmer-baseline":
         cmd_glimmer_baseline(args)
+    elif args.cmd == "check-cost":
+        cmd_check_cost(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":

@@ -1,0 +1,122 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2c04a2797..8b093df8f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -405,7 +405,10 @@ struct vk_queue {
+     bool transfer_only;
+ };
+ 
+-static constexpr uint32_t mul_mat_vec_max_cols = 8;
++// duo engine: room for up to 16 positions in one mat-vec pass (a drafter check of 9-16 tokens);
++// the number actually used is ggml_vk_mul_mat_vec_max_cols(), 8 unless DUO_VK_MMV_COLS says otherwise
++static constexpr uint32_t mul_mat_vec_max_cols = 16;
++static constexpr uint32_t mul_mat_vec_default_cols = 8;
+ 
+ static constexpr uint32_t p021_max_gqa_ratio = 8;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f37c9d204..43c9c6eb8 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1808,8 +1808,23 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
+ }
+ 
+ // CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
++// duo engine: DUO_VK_MMV_COLS=N (1-16) sends passes of up to N positions to the mat-vec kernels, which read each
++// weight once for all of them, instead of the tiled matrix kernel; stock llama.cpp stops at 8
++static uint32_t ggml_vk_duo_mmv_cols() {
++    static const uint32_t cols = [] {
++        const char * v = getenv("DUO_VK_MMV_COLS");
++        const int x = v ? atoi(v) : 0;
++        const uint32_t c = (x >= 1 && x <= (int) mul_mat_vec_max_cols) ? (uint32_t) x : mul_mat_vec_default_cols;
++        if (c != mul_mat_vec_default_cols) {
++            GGML_LOG_INFO("duo vk: mat-vec kernels take up to %u positions per pass\n", c);
++        }
++        return c;
++    }();
++    return cols;
++}
++
+ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
+-    return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
++    return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : ggml_vk_duo_mmv_cols();
+ }
+ 
+ static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
+@@ -9444,7 +9459,7 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+     if (ctx->num_additional_fused_ops == 0 &&
+         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
+         (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16 || ggml_is_quantized(src1->type)) &&
+-        dst->ne[0] == 1 && dst->ne[1] > mul_mat_vec_max_cols &&
++        dst->ne[0] == 1 && dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(ctx->device) &&
+         src0->ne[2] == 1 && src0->ne[3] == 1 &&
+         src1->ne[2] == 1 && src1->ne[3] == 1 &&
+         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 293e7dd2c..8d074a145 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -949,7 +949,54 @@ static const ggml_type other_types[] = {
+ #pragma optimize("", off)
+ #endif
+ 
++// duo engine: DUO_MMV_SHAPES="q4_K:5120:17408,q6_K:1024:5120" adds mat-vec cases for one model's own weight
++// shapes (type:rows:cols), at DUO_MMV_NS="1,2,...,16" positions each; engine.py's check-cost reads them from the GGUF
++static void duo_add_env_mul_mat_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    const char * shapes = getenv("DUO_MMV_SHAPES");
++    if (shapes == nullptr || *shapes == 0) {
++        return;
++    }
++    std::vector<int> ns;
++    {
++        const char * v = getenv("DUO_MMV_NS");
++        std::string s = (v && *v) ? v : "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16";
++        size_t pos = 0;
++        while (pos < s.size()) {
++            size_t e = s.find(',', pos);
++            if (e == std::string::npos) { e = s.size(); }
++            const int n = atoi(s.substr(pos, e - pos).c_str());
++            if (n > 0) { ns.push_back(n); }
++            pos = e + 1;
++        }
++    }
++    std::string s = shapes;
++    size_t pos = 0;
++    while (pos < s.size()) {
++        size_t e = s.find(',', pos);
++        if (e == std::string::npos) { e = s.size(); }
++        const std::string item = s.substr(pos, e - pos);
++        pos = e + 1;
++        const size_t c1 = item.find(':');
++        const size_t c2 = c1 == std::string::npos ? c1 : item.find(':', c1 + 1);
++        if (c2 == std::string::npos) { continue; }
++        const std::string tname = item.substr(0, c1);
++        const int64_t m = atoll(item.substr(c1 + 1, c2 - c1 - 1).c_str());
++        const int64_t k = atoll(item.substr(c2 + 1).c_str());
++        ggml_type type = GGML_TYPE_COUNT;
++        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
++            const char * name = ggml_type_name((ggml_type) t);
++            if (name && tname == name) { type = (ggml_type) t; break; }
++        }
++        if (type == GGML_TYPE_COUNT || m <= 0 || k <= 0) { continue; }
++        for (int n : ns) {
++            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++        }
++    }
++}
++
+ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    duo_add_env_mul_mat_cases(test_cases);
++
+     std::default_random_engine rng(0);
+     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type));
+@@ -1947,6 +1994,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ #endif
+ 
+ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    duo_add_env_mul_mat_cases(test_cases);
++
+ 
+     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
+     for (int n : {1, 2, 4, 8}) {

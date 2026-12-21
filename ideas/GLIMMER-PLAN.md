@@ -38,10 +38,23 @@ Results go to `glimmer-baseline-results.md`.
 | Radeon alone, drafting 8 (H1) | 7800 XT | 13.8 | 15.2 | 5.2 | 0.68 ms (0.8%) | 16089 | 8/8 |
 | Radeon alone, drafter on CPU (H4) | 7800 XT | 12.8 | 12.3 | 3.69 | 0.58 ms (0.6%) | 14580 | 7/8 |
 
-The 5-step coding task failed in every setup, today's included, which points at the test rather than the model; it is being checked.
+The 5-step coding task failed in every setup because of a bug in the test, not the model: it ran the tests with `python -I`, which also drops the test's own folder, so `from calc import` failed every time. Fixed Dec 21 (`python -E -s`); each run now keeps a step-by-step trace.
 
 - **H2 is ruled out:** the cards wait at most 2.4% of the time between steps.
 - **H3 is confirmed already done:** the sliding-window layers' KV stays at 51.8 MiB from 8K to 128K; only the 13 global layers grow (55 to 884 MiB).
 - **H4 is ruled out:** the drafter on the CPU is 2.5x slower than on the Radeon.
 - **H1:** drafting 8 keeps 5.2 tokens per check against 3.79, but each check of 9 positions costs so much more that writing is 2.3x slower.
 - **Where the time is:** with the drafter, a check of 5 positions takes about 83 ms on both cards, twice the 41 ms of one plain token, though it reads the same weights once. Making a check cost what one token costs would be worth up to about 1.9x, and more with 8 drafted. That is a kernel job, the next step.
+
+## Next: why a check costs twice a token, `./install.sh check-cost`
+
+Drafting 8 means checking 9 positions, and llama.cpp's Vulkan mat-vec kernels, which read each weight once for every position, stop at 8. At 9 the Radeon switches to its tiled matrix kernel, built for long prompts. That cliff fits the drafting-8 result above.
+
+Patch 0014 lets the one-read kernels take up to 16 positions (`DUO_VK_MMV_COLS=16`; off unless set, so nothing changes by default) and lets the kernel test take a model's own weight shapes (`DUO_MMV_SHAPES`). `./install.sh check-cost`:
+
+1. reads every weight shape Glimmer multiplies by from its GGUF
+2. checks the wider kernel against the CPU at 1, 5, 8, 9, 12 and 16 positions
+3. times the whole model's weights at 1 to 16 positions on each card: llama.cpp's kernels, the wider kernel, and the wider kernel with 1 or 4 q4_K rows per workgroup or q6_K on the integer dot path
+4. runs Glimmer on both cards drafting 4 (today), 6, 8, and with the wider kernel 8 and 12: writing speed, kept per check, time per check, tool calls and the coding task
+
+`--kernels-only` stops after step 3. start-glimmer.sh is not changed. Results go to `check-cost-results.md`.
