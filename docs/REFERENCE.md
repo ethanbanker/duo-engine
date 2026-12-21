@@ -326,7 +326,8 @@ Live speeds need the engine started with `--metrics`; the units in `systemd/` do
 | `glimmer-split` | Glimmer's layers shared between the cards by hand, more on the Radeon, keeps the fastest in start-glimmer.sh |
 | `kernel-turns` | Full Glimmer worker turns with the 1080 Ti kernels kernel-bench chose against the ones before, keeps the faster |
 | `live [--since TIME]` | Every request the engine serves, from its journal: tokens reused and read, read time, tokens written and speed, with full re-reads, very long outputs and queued requests flagged |
-| `cache-reuse N` | Adds `--cache-reuse N` to start-glimmer.sh and restarts the engine: when a new chat's prompt differs from the one held only in a few places near its start, the matching stretches after the difference are reused instead of read again. `cache-reuse 0` takes it out |
+| `prompt-diff on` / `off` | Has the engine log where each new prompt first differs from the one it holds, and `live` shows those lines. While it's on, the engine's `/slots` page also shows the prompts it holds, so turn it off after |
+| `cache-reuse N` | Adds `--cache-reuse N` to start-glimmer.sh and restarts the engine: when a new chat's prompt differs from the one held only in a few places near its start, the matching stretches after the difference are reused instead of read again. `cache-reuse 0` takes it out. It can't help Glimmer 1.5, whose sliding-window layers keep only recent tokens |
 | `use-glimmer` | Make start-engine.sh (the engine Hermes uses on port 8080) run Glimmer; the Qwen script is kept as start-engine-qwen.sh |
 | `use-qwen` | Make start-engine.sh run Qwen again |
 | `kernel-set ONE CHECKS` | Put a 1080 Ti q4_K kernel choice into start-glimmer.sh with no test (e.g. 15 14) |

@@ -4401,6 +4401,9 @@ def cmd_live(args):
                 when = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             except ValueError:
                 when = None
+            dm = re.search(r"\| task -?\d+ \| (old|new): \.\.\. (.*)$", line)
+            if dm:
+                print(f"  prompt differs here, {'held  ' if dm.group(1) == 'old' else 'new   '}: ...{dm.group(2)[:220]}", flush=True)
             if "cache_reuse is not supported" in line or "cache reuse is not supported" in line:
                 print("  note: the engine says --cache-reuse can't work here: " + line.split(": ", 1)[-1].strip()[-160:], flush=True)
             for kind, rx in LIVE_RE.items():
@@ -4459,6 +4462,24 @@ def cmd_cache_reuse(args):
     restart_engine()
 
 
+def cmd_prompt_diff(args):
+    """have the engine log where a new request's prompt first differs from the one it holds (llama.cpp's
+    LLAMA_SERVER_SLOTS_DEBUG), so ./install.sh live can show what changes between an agent's jobs. off takes it out:
+    while it's on, the engine's /slots page also shows the prompts it holds"""
+    sg = ROOT / "start-glimmer.sh"
+    if not sg.exists():
+        die("no start-glimmer.sh yet: run ./install.sh glimmer-tune first")
+    keys = ("LLAMA_SERVER_SLOTS_DEBUG", "LLAMA_SERVER_SLOTS_N_DIFF")
+    lines = [l for l in sg.read_text().splitlines() if not any(l.startswith(f"export {k}=") for k in keys)]
+    if args.state == "on":
+        at = next((i for i, l in enumerate(lines) if l.startswith("exec ")), len(lines))
+        lines[at:at] = ["export LLAMA_SERVER_SLOTS_DEBUG=1", "export LLAMA_SERVER_SLOTS_N_DIFF=24"]
+    sg.write_text("\n".join(lines) + "\n")
+    say("start-glimmer.sh now logs where each new prompt first differs from the last one. ./install.sh live shows it; "
+        "./install.sh prompt-diff off takes it out." if args.state == "on" else "start-glimmer.sh: prompt differences no longer logged.")
+    restart_engine()
+
+
 def cmd_rebuild(args):
     """build the engine again with the current patches, without the benchmark"""
     work = Path(args.work).expanduser().resolve()
@@ -4511,6 +4532,8 @@ def main():
     sub.add_parser("kernel-bench", help="how fast each card's kernels read each weight type, against its memory speed")
     lv = sub.add_parser("live", help="every request the engine serves, from its journal: reused, read, written, speed (Ctrl+C to stop)")
     lv.add_argument("--since", help='show past requests instead of following, e.g. --since "2 hours ago"')
+    pd = sub.add_parser("prompt-diff", help="log where each new prompt first differs from the one the engine holds (on/off)")
+    pd.add_argument("state", choices=["on", "off"])
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
     sub.add_parser("use-glimmer", help="make start-engine.sh (Hermes' engine) run Glimmer; the Qwen script is kept")
@@ -4537,6 +4560,9 @@ def main():
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
         i = argv.index("kernel-set")
         argv = argv[:i] + argv[i + 3:] + argv[i:i + 3]
+    if "prompt-diff" in argv:  # one word of its own
+        i = argv.index("prompt-diff")
+        argv = argv[:i] + argv[i + 2:] + argv[i:i + 2]
     if "cache-reuse" in argv:  # one number of its own
         i = argv.index("cache-reuse")
         argv = argv[:i] + argv[i + 2:] + argv[i:i + 2]
@@ -4575,6 +4601,8 @@ def main():
         cmd_kernel_set(args)
     elif args.cmd == "two-workers":
         cmd_two_workers(args)
+    elif args.cmd == "prompt-diff":
+        cmd_prompt_diff(args)
     elif args.cmd == "cache-reuse":
         cmd_cache_reuse(args)
     elif args.cmd == "live":
