@@ -1529,7 +1529,7 @@ def gguf_tensor_bytes(path):
                 v = skip_val(t)
                 if key == "general.alignment" and t == 4:
                     align = struct.unpack("<I", v)[0]
-                if re.fullmatch(r"[^.]+\.(block_count|nextn_predict_layers)", key) and t == 4:
+                if re.fullmatch(r"[^.]+\.(block_count|nextn_predict_layers|expert_count|expert_used_count)", key) and t == 4:
                     out["@" + key.rsplit(".", 1)[1]] = struct.unpack("<I", v)[0]
             infos = []
             for _ in range(n_t):
@@ -1544,7 +1544,7 @@ def gguf_tensor_bytes(path):
         for i, (off, name) in enumerate(infos):
             end = infos[i + 1][0] if i + 1 < len(infos) else size - start
             out[name] = end - off
-    # keys starting with @ hold block_count and nextn_predict_layers
+    # keys starting with @ hold block_count, nextn_predict_layers, expert_count and expert_used_count
     return out
 
 
@@ -4683,6 +4683,251 @@ def cmd_rebuild(args):
     say(f"\n  Engine built: {bld / 'bin' / 'llama-server'}" + (" (Vulkan + CUDA)" if cfg.get("cuda") else " (Vulkan only)"))
 
 
+
+# ---------------------------------------------------------------- moe-time: where one written token's time goes
+
+MOE_MODELS = ("*Qwen3-30B-A3B*Q4_K_M*.gguf", "*Qwen4-35B-A3B*Q4_K*-00001-of-*.gguf", "*Qwen4-35B-A3B*Q4_K*.gguf",
+              "*35B-A3B*Q4_K*.gguf", "*30B-A3B*Q4_K*.gguf")
+MOE_FREQ = 16  # the Vulkan timer prints every 16 graphs
+
+
+def find_moe_model(args, work):
+    """the mixture-of-experts model to time: --model, else one already on disk. Never downloads"""
+    if args.model:
+        m = Path(args.model).expanduser()
+        if not m.is_file():
+            die(f"{m} isn't a file")
+        return m
+    roots = [work / "models", Path.home() / "models"]
+    for pat in MOE_MODELS:
+        for r in roots:
+            hits = sorted(x for x in r.rglob(pat) if x.is_file()) if r.is_dir() else []
+            if hits:
+                return hits[0]
+    die("No 30-35B mixture-of-experts GGUF on disk (looked in work/models and ~/models). Nothing was downloaded. "
+        "Pass one with --model PATH.")
+
+
+def moe_layout(tb):
+    """per layer: (bytes every token reads, expert bytes of which each token reads used/count), the output layer's bytes,
+    and the expert counts. The token table (and Qwen4's per-layer table) is one row per token, so it is left out"""
+    n_layer = tb.get("@block_count") or 0
+    n_mtp = tb.get("@nextn_predict_layers") or 0
+    n_exp, used = tb.get("@expert_count") or 0, tb.get("@expert_used_count") or 0
+    if not n_layer or not n_exp or not used:
+        die("this model has no expert_count / expert_used_count: it isn't a mixture-of-experts model")
+    layers = [[0, 0] for _ in range(n_layer)]
+    out, exp_tensors = 0, set()
+    for name, b in tb.items():
+        if name.startswith("@") or "token_embd" in name:
+            continue
+        m = re.match(r"blk\.(\d+)\.(.+)$", name)
+        if m:
+            il = int(m.group(1))
+            if il >= n_layer - n_mtp:  # the drafting layer is not run without a drafter
+                continue
+            if "_exps" in m.group(2):
+                layers[il][1] += b
+                exp_tensors.add(m.group(2))
+            else:
+                layers[il][0] += b
+        elif name.startswith("output.") and name != "output_norm.weight":
+            out += b
+        elif name.startswith("output_norm"):
+            out += b
+    if not out and "token_embd.weight" in tb:  # the output reuses the token table, read whole
+        out = tb["token_embd.weight"]
+    return {"layers": layers[:n_layer - n_mtp], "output": out, "n_exp": n_exp, "used": used,
+            "exp_tensors": len({re.sub(r"\.(weight|bias|scale)$", "", t) for t in exp_tensors if t.endswith("weight")})}
+
+
+def layer_devices(txt, n_layer):
+    """which device each layer (and the output, as layer n_layer) was loaded on, from the -lv 4 load log"""
+    dev = {}
+    for il, d in re.findall(r"load_tensors: layer\s+(\d+) assigned to device ([^\s,]+)", txt):
+        dev[int(il)] = d
+    return dev
+
+
+def moe_vk_perf(txt, radeon_layers, exp_per_layer):
+    """GGML_VK_PERF_LOGGER reports while writing, per token: each kind of Radeon kernel's calls, us and GB/s"""
+    blocks = re.findall(r"Vulkan Timings:\n(.*?)\nTotal time: ([\d.e+]+) us", txt, re.S)
+    keep = []
+    for body, total in blocks:
+        lines = re.findall(r"^(.*?): (\d+) x ([\d.e+-]+) us = ([\d.e+-]+) us", body, re.M)
+        widths = [int(m.group(1)) for n, *_ in lines for m in [re.search(r"MUL_MAT\w* \S+ m=\d+ n=(\d+)", n)]
+                  if m and "MUL_MAT_ID" not in n]
+        if not lines or not widths or max(widths) > 1:  # writing one token at a time only
+            continue
+        keep.append(lines)
+    keep = keep[1:] if len(keep) > 2 else keep
+    if not keep:
+        return {}
+    classes, toks = {}, 0.0
+    for lines in keep:
+        exp_calls = sum(int(c) for n, c, _, _ in lines if "MUL_MAT_ID" in n)
+        per = MOE_FREQ
+        if radeon_layers and exp_per_layer and exp_calls:
+            per = max(1, round(exp_calls / (radeon_layers * exp_per_layer)))
+        toks += per
+        for name, calls, _, us in lines:
+            name = name.strip()
+            m_id = re.search(r"MUL_MAT_ID\w* (\S+) m=(\d+) n=(\d+) k=(\d+)", name)
+            m_mv = re.search(r"MUL_MAT\w* (\S+) m=(\d+) n=1 k=(\d+)", name)
+            if m_id:
+                cls, nbytes = "expert mat-vecs", int(m_id.group(2)) * int(m_id.group(3)) * int(m_id.group(4)) * BPW.get(m_id.group(1), 0) / 8
+            elif m_mv:
+                big = int(m_mv.group(2)) >= 32000
+                cls = "output layer (lm_head)" if big else "attention and router mat-vecs"
+                nbytes = int(m_mv.group(2)) * int(m_mv.group(3)) * BPW.get(m_mv.group(1), 0) / 8
+            elif "FLASH_ATTN" in name:
+                cls, nbytes = "attention over the cache", 0
+            elif re.search(r"TOP_K|TOPK|ARGSORT|SOFT_MAX|ARGMAX", name):
+                cls, nbytes = "expert choice (softmax, top-k)", 0
+            else:
+                cls, nbytes = "small ops (norms, rope, adds, copies)", 0
+            c = classes.setdefault(cls, {"calls": 0, "us": 0.0, "bytes": 0.0, "kinds": {}})
+            c["calls"] += int(calls)
+            c["us"] += float(us)
+            c["bytes"] += nbytes * int(calls)
+            short = re.sub(r"\s*\([^)]*\),?", "", name).strip()
+            k = c["kinds"].setdefault(short, [0, 0.0])
+            k[0] += int(calls)
+            k[1] += float(us)
+    out = {}
+    for cls, c in classes.items():
+        row = {"calls": round(c["calls"] / toks, 1), "ms": round(c["us"] / toks / 1000, 3)}
+        if c["bytes"] and c["us"]:
+            row["gbs"] = round(c["bytes"] / (c["us"] * 1e-6) / 1e9)
+            row["ideal_ms"] = round(c["bytes"] / toks / (CARD_GBS["amd"] * 1e9) * 1000, 3)
+        row["top"] = sorted(((n, round(v[1] / toks / 1000, 3), round(v[0] / toks, 1)) for n, v in c["kinds"].items()),
+                            key=lambda x: -x[1])[:4]
+        out[cls] = row
+    return {"tokens": toks, "classes": out, "kernel_ms": round(sum(r["ms"] for r in out.values()), 3),
+            "kernels": round(sum(r["calls"] for r in out.values()))}
+
+
+def cmd_moe_time(args):
+    """where one written token's time goes for a 30-35B mixture-of-experts model on both cards, against what each card
+    must read for it at its memory speed. Read-only: stops the engine while it runs and starts it again after"""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    model = find_moe_model(args, work)
+    lay = moe_layout(gguf_tensor_bytes(model))
+    say(f"\n[moe-time] {model.name}: {len(lay['layers'])} layers, {lay['n_exp']} experts, {lay['used']} per token")
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    stop_ollama()  # the engine and its watchers start again when this ends, however it ends
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    nv = nv_cuda or nv_vk
+    if not amd:
+        die("the Radeon isn't visible to the engine")
+    devices = f"{amd['id']},{nv['id']}" if nv else amd["id"]
+    ctx = args.ctx if "--ctx" in sys.argv else 32768
+    argv = ["--device", devices, "-c", str(ctx), "-np", "1"] + BASE + ["-ub", "512", "-b", "2048", "--fit", "on"]
+    base_env = dict(env, DUO_FAST_HANDOFF="1", **kernel_env(work))
+    say(f"  {devices}, context {ctx // 1024}K, no drafter. Two loads of about two minutes each: one times each card's "
+        "part of a token, one times each kernel on the Radeon.")
+
+    def load(name, e):
+        log = logs / f"moe-time-{name}.log"
+        r = {"name": name}
+        try:
+            with Server(bin_dir, model, argv, dict(base_env, **e), log) as s:
+                post(s.url + "/completion", {"prompt": STORY, "n_predict": 32, "temperature": 0, "cache_prompt": False})
+                r["decode"] = decode_speed(s.url, 256, 2)
+            r["ok"] = True
+        except Exception as ex:
+            r["ok"], r["error"] = False, str(ex)[-600:]
+            say(f"     FAILED: {str(ex)[-300:]}")
+        r["txt"] = log.read_text(errors="replace") if log.exists() else ""
+        return r
+
+    t = load("timing", {"DUO_SPLIT_TIMING": "64"})
+    p = load("kernels", {"GGML_VK_PERF_LOGGER": "1", "GGML_VK_PERF_LOGGER_FREQUENCY": str(MOE_FREQ)})
+    if not t["ok"]:
+        die(f"the model didn't run: {t.get('error')}. Log: {logs / 'moe-time-timing.log'}")
+
+    n_layer = len(lay["layers"])
+    ldev = layer_devices(t["txt"], n_layer)
+    per_dev = {}
+    for il, (dense, exp) in enumerate(lay["layers"]):
+        d = ldev.get(il, "?")
+        a = per_dev.setdefault(d, {"layers": 0, "dense": 0.0, "experts": 0.0, "output": 0.0})
+        a["layers"] += 1
+        a["dense"] += dense
+        a["experts"] += exp * lay["used"] / lay["n_exp"]
+    od = ldev.get(n_layer, "?")
+    per_dev.setdefault(od, {"layers": 0, "dense": 0.0, "experts": 0.0, "output": 0.0})["output"] += lay["output"]
+    gbs = lambda d: CARD_GBS["amd"] if amd and d == amd["id"] else CARD_GBS["nvidia"] if d.startswith(("CUDA", "Vulkan")) else 50.0
+    for d, a in per_dev.items():
+        a["bytes"] = a["dense"] + a["experts"] + a["output"]
+        a["ideal_ms"] = a["bytes"] / (gbs(d) * 1e9) * 1000
+    tm = split_timing(t["txt"])
+    tps = (t.get("decode") or {}).get("tps") or 0
+    wall = 1000 / tps if tps else None
+    vk = moe_vk_perf(p["txt"], per_dev.get(amd["id"], {}).get("layers"), lay["exp_tensors"]) if p["ok"] else {}
+    total_bytes = sum(a["bytes"] for a in per_dev.values())
+    floor = sum(a["ideal_ms"] for a in per_dev.values())
+
+    G = lambda b: f"{b / 1e9:.2f} GB"
+    L = [f"# Where one written token's time goes: {model.name}", "",
+         f"Date: {time.strftime('%Y-%m-%d %H:%M')}. {devices}, context {ctx // 1024}K, no drafter, layers shared by --fit, "
+         f"{lay['used']} of {lay['n_exp']} experts per token.", "",
+         f"**Writing speed: {tps} tok/s, {round(wall, 2) if wall else '-'} ms per token.** Each token has to read "
+         f"{G(total_bytes)} of weights. At each card's full memory speed that takes {floor:.2f} ms, a ceiling of "
+         f"{round(1000 / floor) if floor else '-'} tok/s without a drafter.", "",
+         "## What each card reads per token", "",
+         "| Device | Layers | Attention and router | Experts (only the ones chosen) | Output layer | Floor at full memory speed |",
+         "|---|---|---|---|---|---|"]
+    for d, a in sorted(per_dev.items()):
+        L.append(f"| {d} | {a['layers']} | {G(a['dense'])} | {G(a['experts'])} | {G(a['output'])} | {a['ideal_ms']:.2f} ms |")
+    L += ["", "## One token, in ms", "", "| Part | Measured | Floor | Above the floor |", "|---|---|---|---|"]
+    rows = []
+    for d, a in sorted(per_dev.items()):
+        if d in tm:
+            rows.append((f"{d} computing (its kernels and the gaps between them)", tm[d], a["ideal_ms"]))
+    if "hand-offs" in tm:
+        rows.append((f"hand-offs between the cards ({tm.get('hand-off count', '?')} per token)", tm["hand-offs"], 0))
+    if "other" in tm:
+        rows.append(("scheduler between the cards' parts", tm["other"], 0))
+    if wall and tm.get("total"):
+        rows.append(("outside the model (sampling, the server, building the step)", round(wall - tm["total"] * 1.0, 2), 0))
+    for name, ms, ideal in rows:
+        L.append(f"| {name} | {ms:.2f} | {ideal:.2f} | {ms - ideal:.2f} |")
+    if wall:
+        L.append(f"| **total** | **{wall:.2f}** | **{floor:.2f}** | **{wall - floor:.2f}** |")
+    L += ["", "The timed run syncs after each card's part, which costs a little: its own total was "
+          f"{tm.get('total', '-')} ms per token."]
+    if vk:
+        rad = tm.get(amd["id"])
+        L += ["", f"## The Radeon's kernels, per token", "",
+              f"{vk['kernels']} kernels per token, {vk['kernel_ms']:.2f} ms of kernel time"
+              + (f" inside the Radeon's {rad:.2f} ms. The other {rad - vk['kernel_ms']:.2f} ms is the Radeon waiting between "
+                 "kernels: launching them, the barriers between them, and handing the work to the driver." if rad else ".")
+              + " (The kernel timer adds a little to each kernel.)", "",
+              "| Kind | Kernels | ms | GB/s read | Floor ms |", "|---|---|---|---|---|"]
+        for cls, r in sorted(vk["classes"].items(), key=lambda kv: -kv[1]["ms"]):
+            L.append(f"| {cls} | {r['calls']} | {r['ms']:.3f} | {r.get('gbs', '-')} | {r.get('ideal_ms', '-')} |")
+        L += ["", "Slowest kernels of each kind:", ""]
+        for cls, r in sorted(vk["classes"].items(), key=lambda kv: -kv[1]["ms"]):
+            L.append(f"- {cls}: " + "; ".join(f"{n} {ms} ms ({c}x)" for n, ms, c in r["top"]))
+    elif not p["ok"]:
+        L += ["", f"The kernel timing load failed: {p.get('error')}"]
+    report = ROOT / "moe-time-results.md"
+    report.write_text("\n".join(L) + "\n")
+    (work / "moe-time.json").write_text(json.dumps({"model": str(model), "layout": {k: v for k, v in lay.items() if k != "layers"},
+                                                     "per_dev": per_dev, "timing": tm, "tps": tps, "vk": vk,
+                                                     "layer_devices": ldev}, indent=1, default=str))
+    say(f"\n  Report: {report}\nDone. Send me moe-time-results.md.")
+
+
 def main():
     import atexit
     atexit.register(restart_stopped_units)
@@ -4735,6 +4980,7 @@ def main():
     pd.add_argument("state", choices=["on", "off"])
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
+    sub.add_parser("moe-time", help="where one written token's time goes for a 30-35B mixture-of-experts model on both cards, against each card's memory speed; read-only (--model)")
     sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
     sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
     cdp = sub.add_parser("copy-draft", help="copy drafting in front of DFlash-2 in start-glimmer.sh (on/off). On Dec 21 it broke prompt reuse for new Hermes jobs: keep it off")
@@ -4814,6 +5060,8 @@ def main():
         cmd_checkpoints(args)
     elif args.cmd == "prompt-diff":
         cmd_prompt_diff(args)
+    elif args.cmd == "moe-time":
+        cmd_moe_time(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":
