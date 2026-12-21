@@ -4379,6 +4379,8 @@ def live_row(t):
         flags.append("LONG OUTPUT")
     if t.get("queued"):
         flags.append("WAITED")
+    if t.get("idle") is not None and t["idle"] >= 3:
+        flags.append(f"engine idle {t['idle']:.0f} s before it")
     if t.get("ckpts"):
         flags.append(f"{t['ckpts']} restart point{'s' if t['ckpts'] > 1 else ''} saved, {t['ckpt_mib']:.0f} MiB each")
     return (f"{t.get('when', '?'):>8}  prompt {new + reused:>7,} ({reused:>7,} reused, {new:>6,} new)  read {rs:6.1f} s  "
@@ -4420,6 +4422,7 @@ def cmd_live(args):
                 if kind == "start":
                     t["when"] = when.strftime("%H:%M:%S") if when else "?"
                     t["right_after"] = bool(when and last_end and (when - last_end).total_seconds() < 1.0)
+                    t["idle"] = (when - last_end).total_seconds() if when and last_end else None
                 elif kind == "prompt":
                     t["prompt_ms"], t["prompt_n"] = float(m.group(2)), int(m.group(3))
                 elif kind == "gen":
