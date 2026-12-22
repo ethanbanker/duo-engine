@@ -5367,55 +5367,87 @@ def tree_requests(lines):
 
 def tree_truth(req):
     """the token the big model actually wrote at each position of one reply: each draft's last token, and the drafted
-    tokens the next check kept (they were the drafter's first choice)"""
+    tokens the next check kept"""
     truth = {}
     for a, b in zip(req, req[1:]):
         truth[a["pos0"]] = a["last"]
         kept = b["pos0"] - a["pos0"] - 1
         for j in range(1, kept + 1):
-            if j - 1 < len(a["top"]) and a["top"][j - 1]:
-                truth[a["pos0"] + j] = a["top"][j - 1][0][0]
+            if j - 1 < len(a["draft"]):
+                truth[a["pos0"] + j] = a["draft"][j - 1]
     if req:
         truth[req[-1]["pos0"]] = req[-1]["last"]
     return truth
 
 
-def tree_kept(top, true_toks, budget, line=0):
-    """tokens a check would keep with a tree of `budget` guesses built best-first from the drafter's per-position
-    candidates (score = product of its probabilities along the path), counting the big model's own token. With
-    line > 0 the drafter's first choices to that depth go in first and the best other guesses fill the rest."""
+def tree_edges(d, depth, pred):
+    """the drafter's likeliest next candidates at block depth `depth` (0 = first drafted token) after candidate `pred`
+    at the depth before: [(candidate index, token, probability)]"""
+    if depth >= len(d["next"]) or pred >= len(d["next"][depth]):
+        return []
+    ids = d["ids"][depth]
+    return [(k, ids[k], p_) for k, p_ in d["next"][depth][pred] if k < len(ids)]
+
+
+def tree_line(d):
+    """the drafter's own single line: the best next candidate after each one, from candidate 0 at the start"""
+    toks, pred = [], 0
+    for depth in range(len(d["next"])):
+        e = tree_edges(d, depth, pred)
+        if not e:
+            break
+        k, tok, _ = max(e, key=lambda x: x[2])
+        toks.append(tok)
+        pred = k
+    return toks
+
+
+def tree_kept(d, true_toks, budget, line=0):
+    """tokens a check would keep with a tree of `budget` guesses built best-first from the drafter's lattice (a path's
+    score is the product of its step probabilities), counting the big model's own token. With line > 0 the drafter's
+    own line to that depth goes in first and the best other guesses fill the rest."""
     import heapq
     chosen = set()
     heap = []
-    path, score = (), 1.0
-    for i in range(min(line, budget, len(top))):
-        if not top[i]:
+    # a node is (tokens so far, last candidate index); seed the frontier with the root and, with line, the line
+    nodes = [((), 0, 1.0)]
+    pred, toks, sc = 0, (), 1.0
+    for depth in range(min(line, budget, len(d["next"]))):
+        e = tree_edges(d, depth, pred)
+        if not e:
             break
-        path, score = path + (top[i][0][0],), score * top[i][0][1]
-        chosen.add(path)
-    frontier = [((), 1.0)]
-    p0, sc = (), 1.0
-    for i in range(len(path)):
-        p0, sc = p0 + (path[i],), sc * top[i][0][1]
-        frontier.append((p0, sc))
-    for pre, sc in frontier:
-        d_ = len(pre)
-        if d_ < len(top):
-            for tok, p_ in top[d_]:
-                if pre + (tok,) not in chosen:
-                    heapq.heappush(heap, (-sc * p_, d_ + 1, pre + (tok,)))
+        k, tok, p_ = max(e, key=lambda x: x[2])
+        toks, pred, sc = toks + (tok,), k, sc * p_
+        chosen.add(toks)
+        nodes.append((toks, pred, sc))
+    for toks, pred, sc in nodes:
+        for k, tok, p_ in tree_edges(d, len(toks), pred):
+            if toks + (tok,) not in chosen:
+                heapq.heappush(heap, (-sc * p_, len(toks) + 1, toks + (tok,), k))
     while heap and len(chosen) < budget:
-        neg, depth, path = heapq.heappop(heap)
-        chosen.add(path)
-        if depth < len(top):
-            for tok, p_ in top[depth]:
-                heapq.heappush(heap, (neg * p_, depth + 1, path + (tok,)))
-    kept, path = 0, ()
+        neg, depth, toks, k = heapq.heappop(heap)
+        if toks in chosen:
+            continue
+        chosen.add(toks)
+        for k2, tok, p_ in tree_edges(d, depth, k):
+            heapq.heappush(heap, (neg * p_, depth + 1, toks + (tok,), k2))
+    kept, toks = 0, ()
     for t in true_toks:
-        path = path + (t,)
-        if path not in chosen:
+        toks = toks + (t,)
+        if toks not in chosen:
             break
         kept += 1
+    return kept + 1
+
+
+def tree_ceiling(d, true_toks):
+    """tokens kept if every logged edge of the lattice were checked: how deep the true tokens stay reachable"""
+    preds, kept = {0}, 0
+    for depth, t in enumerate(true_toks):
+        nxt = {k for pr in preds for k, tok, _ in tree_edges(d, depth, pr) if tok == t}
+        if not nxt:
+            break
+        preds, kept = nxt, kept + 1
     return kept + 1
 
 
@@ -5423,52 +5455,65 @@ def tree_analysis(path, chains=(4, 6, 8, 12, 15), budgets=(4, 8, 16, 24, 32)):
     lines = []
     for l in Path(path).read_text(errors="replace").splitlines():
         try:
-            lines.append(json.loads(l))
+            d = json.loads(l)
         except ValueError:
-            pass
+            continue
+        if isinstance(d, dict) and "next" in d and "draft" in d:
+            lines.append(d)
     out = {"drafts": len(lines), "chain": {}, "tree": {}, "half": {}, "logged_kept": None}
     reqs = [r for r in tree_requests(lines) if len(r) > 2]
     sums = {("c", n): [0, 0] for n in chains}
     sums.update({("t", b): [0, 0] for b in budgets})
     sums.update({("h", b): [0, 0] for b in budgets})
-    logged = [0, 0]
+    logged, ceil, same, first = [0, 0], [0, 0], [0, 0], [0, 0]
     for r in reqs:
         truth = tree_truth(r)
         for a, b in zip(r, r[1:]):
             logged[0] += b["pos0"] - a["pos0"]
             logged[1] += 1
         for d in r[:-1]:
-            depth = len(d["top"])
+            depth = len(d["next"])
             tt = [truth.get(d["pos0"] + i) for i in range(1, depth + 1)]
             if None in tt:
                 tt = tt[:tt.index(None)]
                 if len(tt) < depth:
                     continue  # near the end of a reply, where what came next isn't known
+            line = tree_line(d)
+            same[0] += line[:len(d["draft"])] == d["draft"]
+            same[1] += 1
+            first[0] += tt[0] in d["ids"][0] if d["ids"] else 0
+            first[1] += 1
             for n in chains:
                 k = 0
-                for i in range(min(n, depth)):
-                    if d["top"][i] and d["top"][i][0][0] == tt[i]:
+                for i in range(min(n, len(line))):
+                    if line[i] == tt[i]:
                         k += 1
                     else:
                         break
                 sums[("c", n)][0] += k + 1
                 sums[("c", n)][1] += 1
             for bgt in budgets:
-                sums[("t", bgt)][0] += tree_kept(d["top"], tt, bgt)
+                sums[("t", bgt)][0] += tree_kept(d, tt, bgt)
                 sums[("t", bgt)][1] += 1
-                sums[("h", bgt)][0] += tree_kept(d["top"], tt, bgt, line=max(1, bgt // 2))
+                sums[("h", bgt)][0] += tree_kept(d, tt, bgt, line=max(1, bgt // 2))
                 sums[("h", bgt)][1] += 1
+            ceil[0] += tree_ceiling(d, tt)
+            ceil[1] += 1
     for (kind, n), (tot, cnt) in sums.items():
         if cnt:
             out[{"c": "chain", "t": "tree", "h": "half"}[kind]][n] = round(tot / cnt, 2)
     out["checks"] = sums[("c", chains[0])][1]
     out["logged_kept"] = round(logged[0] / logged[1], 2) if logged[1] else None
+    out["ceiling"] = round(ceil[0] / ceil[1], 2) if ceil[1] else None
+    out["line_is_draft"] = round(same[0] / same[1], 3) if same[1] else None
+    out["first_in_candidates"] = round(first[0] / first[1], 3) if first[1] else None
+    out["candidates"] = len(lines[0]["ids"][0]) if lines and lines[0]["ids"] else None
     out["replies"] = len(reqs)
     return out
 
 
 def cmd_tree_probe(args):
-    """the next step's yes or no: logs the drafter's top 8 candidates at every position while Glimmer writes real
+    """the next step's yes or no: logs the DFlash-2 drafter's candidates and its likeliest next steps between them while Glimmer writes real
     replies (patch 0019), then counts how many tokens a check would keep with a tree of 4-32 guesses against a
     single line of 4-15. Read-only for start-glimmer.sh."""
     work = Path(args.work).expanduser().resolve()
@@ -5495,7 +5540,7 @@ def cmd_tree_probe(args):
     genv = dict(env, **cur["env"], DUO_VK_MMV_COLS="16", DUO_DFLASH_TOPK_LOG=str(topk))
     gextra = dict(WORKER_THINKING, reasoning_effort="medium")
     prompts = [l.strip() for l in (ROOT / "ideas" / "giant_prompts.txt").read_text().splitlines() if l.strip()]
-    say(f"\n[tree-probe] Glimmer drafting 15 ahead, logging the drafter's top 8 at every position: "
+    say(f"\n[tree-probe] Glimmer drafting 15 ahead, logging the drafter's candidates at every position: "
         f"{len(prompts)} prompts, the tool-call check and the coding task")
     with Server(bin_dir, gmodel, argv, genv, logs / "tree-probe.log") as s_:
         for i, pr in enumerate(prompts, 1):
@@ -5512,13 +5557,19 @@ def cmd_tree_probe(args):
     if not topk.exists() or topk.stat().st_size == 0:
         die(f"the drafter logged nothing: is the build up to date with patch 0019? See {logs / 'tree-probe.log'}")
     a = tree_analysis(topk)
+    if not a["drafts"]:
+        die(f"the drafter's log has no lattice lines: is the build up to date with the Dec 22 patch 0019? See {logs / 'tree-probe.log'}")
     (work / "tree-probe.json").write_text(json.dumps(a, indent=1))
     # one check's cost on both cards at n positions, from Dec 21's runs (check-time, check-fix, check-cost):
     # the big model at 5, 7 and 9 positions (9 with patch 0014) and the drafter's call
     big = {1: 43.7, 5: 52.4, 7: 68.5, 9: 85.7}
     L = ["# What a tree of DFlash guesses would keep", "", f"Model: {gmodel.name}, both cards, thinking on, temperature 0. "
          f"{a['replies']} replies, {a['checks']} checks scored. Each check's kept tokens include the big model's own token. "
-         f"The run drafted 15 ahead; its own checks kept {a['logged_kept']} on average, which the 15-long line below should match.", "",
+         f"The run drafted 15 ahead; its own checks kept {a['logged_kept']} on average, which the 15-long line below should match. "
+         f"The drafter offers {a.get('candidates')} candidates per position; the true next token was among them "
+         f"{round(100 * (a.get('first_in_candidates') or 0))}% of the time, and the rebuilt line matched what it drafted "
+         f"{round(100 * (a.get('line_is_draft') or 0))}% of the time. Checking every likely branch it logged would keep "
+         f"{a.get('ceiling')} at most.", "",
          "| guesses checked | as a single line | as a tree, best guesses first | as a tree, half a line of first choices then the best others |",
          "|---|---|---|---|"]
     for n in sorted(set(a["chain"]) | set(a["tree"])):

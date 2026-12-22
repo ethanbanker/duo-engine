@@ -1,52 +1,74 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 79ca8d56b..d47eb63b6 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1381,12 +1381,34 @@ public:
+@@ -1786,6 +1786,53 @@
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
  
-             auto & result = *dp.result;
- 
-+            // duo engine (patch 0019): DUO_DFLASH_TOPK_LOG=FILE writes the drafter's top candidates at every block
-+            // position, one JSON line per draft, so ./install.sh tree-probe can work out what a tree of guesses would keep
-+            static FILE * duo_topk_log = [] {
++            // duo engine (patch 0019): DUO_DFLASH_TOPK_LOG=FILE writes the selector's lattice for every draft, one JSON
++            // line: at each block position its candidate tokens and, for each previous candidate, the 4 likeliest
++            // next ones; ./install.sh tree-probe reads it to work out what a tree of guesses would keep
++            static FILE * duo_topk_log2 = [] {
 +                const char * f = getenv("DUO_DFLASH_TOPK_LOG");
 +                return f && *f ? fopen(f, "a") : nullptr;
 +            }();
 +            std::string duo_line;
-+            if (duo_topk_log) {
++            if (duo_topk_log2) {
 +                duo_line = "{\"seq\":" + std::to_string(seq_id) + ",\"pos0\":" + std::to_string(dp.pos0) +
-+                           ",\"last\":" + std::to_string(dp.id_last) + ",\"top\":[";
-+            }
-+
-             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
-             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
- 
-                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
- 
-+                if (duo_topk_log) {
++                           ",\"last\":" + std::to_string(dp.id_last) + ",\"ids\":[";
++                std::string mats = "],\"next\":[";
++                const int32_t top_k = selector_top_k;
++                std::vector<float> pr(top_k);
++                std::vector<int32_t> order(top_k);
++                for (int32_t i = 1; i < n_block_tokens; ++i) {
++                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
 +                    duo_line += i > 1 ? ",[" : "[";
-+                    for (int k = 0; k < std::min(8, (int) cur_p->size); ++k) {
-+                        char buf[48];
-+                        snprintf(buf, sizeof(buf), "%s[%d,%.4f]", k ? "," : "", cur_p->data[k].id, cur_p->data[k].p);
-+                        duo_line += buf;
++                    for (int32_t k = 0; k < top_k; ++k) {
++                        duo_line += (k ? "," : "") + std::to_string((llama_token) row[k]);
 +                    }
 +                    duo_line += "]";
++                    mats += i > 1 ? ",[" : "[";
++                    for (int32_t pk = 0; pk < top_k; ++pk) {
++                        const float * sc = row + top_k + (size_t) pk * top_k;
++                        const float mx = *std::max_element(sc, sc + top_k);
++                        float sum = 0.0f;
++                        for (int32_t k = 0; k < top_k; ++k) {
++                            pr[k] = std::exp(sc[k] - mx);
++                            sum += pr[k];
++                            order[k] = k;
++                        }
++                        std::partial_sort(order.begin(), order.begin() + std::min(4, top_k), order.end(),
++                                          [&](int32_t a, int32_t b) { return pr[a] > pr[b]; });
++                        mats += pk ? ",[" : "[";
++                        for (int32_t r = 0; r < std::min(4, top_k); ++r) {
++                            char buf[40];
++                            snprintf(buf, sizeof(buf), "%s[%d,%.4f]", r ? "," : "", order[r], pr[order[r]] / sum);
++                            mats += buf;
++                        }
++                        mats += "]";
++                    }
++                    mats += "]";
 +                }
++                duo_line += mats + "]";
++            }
 +
-                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                     LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                             seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
-@@ -1404,6 +1426,12 @@ public:
-                 result.push_back(id);
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1836,6 +1883,16 @@
+                 result.push_back((llama_token) row[predecessor]);
              }
  
-+            if (duo_topk_log) {
-+                duo_line += "],\"kept_until\":" + std::to_string(result.size()) + "}\n";
-+                fputs(duo_line.c_str(), duo_topk_log);
-+                fflush(duo_topk_log);
++            if (duo_topk_log2) {
++                duo_line += ",\"draft\":[";
++                for (size_t k = 0; k < result.size(); ++k) {
++                    duo_line += (k ? "," : "") + std::to_string(result[k]);
++                }
++                duo_line += "]}\n";
++                fputs(duo_line.c_str(), duo_topk_log2);
++                fflush(duo_topk_log2);
 +            }
 +
              if (result.size() < (size_t) params.n_min) {
                  result.clear();
-             }
+                 if (sample) {
