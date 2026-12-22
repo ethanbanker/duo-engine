@@ -1,0 +1,45 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 20d0cb66c..375f478ae 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1360,6 +1360,12 @@ static void mul_mat_vec_q_moe_launch(
+ 
+ // duo engine: the block shape chosen in the environment, read once: DUO_MMVQ_Q4K_1 (one token), DUO_MMVQ_Q4K_N (2 to 8).
+ // 1 to 8 are block shapes for llama.cpp's kernel, 9 to 13 the duo vector kernel below (see duo_mmvq_q4k_vec_pick).
++static int duo_mmvq_cfg_other(ggml_type type) {
++    const auto rd = [](const char * name) { const char * e = getenv(name); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG ? v : 0; };
++    static const int q8 = rd("DUO_MMVQ_Q8_1"), q5 = rd("DUO_MMVQ_Q5K_1"), q6 = rd("DUO_MMVQ_Q6K_1");
++    return type == GGML_TYPE_Q8_0 ? q8 : type == GGML_TYPE_Q5_K ? q5 : type == GGML_TYPE_Q6_K ? q6 : 0;
++}
++
+ static int duo_mmvq_cfg(bool one) {
+     static const int c1 = [] { const char * e = getenv("DUO_MMVQ_Q4K_1"); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 7 ? v : 0; }();
+     static const int cn = [] { const char * e = getenv("DUO_MMVQ_Q4K_N"); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 7 ? v : 0; }();
+@@ -1813,6 +1819,27 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         return;
+     }
+ 
++    // duo engine (patch 0016): the same block shapes (1 to 8) for q8_0, q5_K and q6_K on Pascal, one token at a time, with
++    // or without expert ids: DUO_MMVQ_Q8_1, DUO_MMVQ_Q5K_1, DUO_MMVQ_Q6K_1. Qwen4 keeps its attention and DeltaNet weights in
++    // q8_0 and its experts' down weights in q5_K and q6_K, which the 1080 Ti read at about 190 GB/s of its 484
++    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
++        const int want = (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) ? duo_mmvq_cfg_other(type) : 0;
++        if (want > 0 && want <= DUO_MMVQ_NCFG) {
++            const bool done = duo_mmvq_try<type, 1>(want, fusion, nrows_x, nchannels_dst, nsamples_dst, warp_size, vx, vy, ids, dst,
++                type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x,
++                stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++            if (done) {
++                static bool logged = false;
++                if (!logged) {
++                    logged = true;
++                    GGML_LOG_INFO("%s: duo %s mat-vec block shape: %d warps x %d rows\n", __func__, ggml_type_name(type),
++                                  duo_mmvq_nwarps(want), duo_mmvq_rpb(want));
++                }
++                return;
++            }
++        }
++    }
++
+     if constexpr (type == GGML_TYPE_Q4_K) {
+         const int want = table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? duo_mmvq_cfg(ncols_dst == 1) : 0;
+         // the duo vector kernel takes the plain case: one matrix, no expert ids, an F32 result, and on one token an

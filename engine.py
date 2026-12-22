@@ -5402,7 +5402,7 @@ def layer_devices(txt, lay, order):
     return dev, f"worked out from each card's model buffer (matched to within {best[0] / 2**20:.0f} MiB)"
 
 
-def moe_vk_perf(txt, radeon_layers, exp_per_layer, header="Vulkan Timings", gbs_card=None):
+def moe_vk_perf(txt, radeon_layers, exp_per_layer, header="Vulkan Timings", gbs_card=None, parts=1.0):
     """a kernel timer's reports while writing, per token: each kind of kernel's calls, us and GB/s. The Radeon's comes from
     GGML_VK_PERF_LOGGER, the 1080 Ti's from patch 0015 (DUO_CUDA_PERF, header "CUDA Timings", with its token count)"""
     gbs_card = gbs_card or CARD_GBS["amd"]
@@ -5423,7 +5423,7 @@ def moe_vk_perf(txt, radeon_layers, exp_per_layer, header="Vulkan Timings", gbs_
     classes, toks = {}, 0.0
     for lines, ntok in keep:
         exp_calls = sum(int(c) for n, c, _, _ in lines if "MUL_MAT_ID" in n)
-        per = ntok or MOE_FREQ
+        per = ntok / (parts or 1.0) if ntok else MOE_FREQ  # patch 0015 counts the card's graphs, parts of them per token
         if not ntok and radeon_layers and exp_per_layer and exp_calls:
             per = max(1, round(exp_calls / (radeon_layers * exp_per_layer)))
         toks += per
@@ -5491,6 +5491,145 @@ def cuda_graphs_in_build(work, bld, jobs, env):
     return "in the build (rebuilt now)" if in_binary() else f"still not in the built engine, see {log}"
 
 
+MOE_KERNEL_KEYS = {"q8_0": "DUO_MMVQ_Q8_1", "q5_K": "DUO_MMVQ_Q5K_1", "q6_K": "DUO_MMVQ_Q6K_1"}
+
+
+def moe_kernel_env(work):
+    """the 1080 Ti block shapes moe-kernels chose for Qwen4 (patch 0016), or none"""
+    try:
+        d = json.loads((Path(work) / "moe-kernel.json").read_text())
+        return {k: str(v) for k, v in d.items() if k in MOE_KERNEL_KEYS.values() and str(v) != "0"}
+    except (OSError, ValueError):
+        return {}
+
+
+def moe_shapes(model):
+    """{(type, rows, cols): count per token} of every matrix one written token multiplies by, all files of a split model.
+    Expert weights count as their 2-D slice, once per chosen expert"""
+    p = Path(model)
+    m = re.match(r"(.*)-\d{5}-of-(\d{5})\.gguf$", p.name)
+    files = sorted(p.parent.glob(f"{m.group(1)}-*-of-{m.group(2)}.gguf")) if m else [p]
+    used = moe_layout(gguf_tensor_bytes(model))["used"]
+    shapes, names, ts = {}, set(), []
+    for f in files:
+        ts += gguf_tensors(f)
+    for name, t, dims in ts:
+        names.add(name)
+        if t == "f32" or not (name.startswith("blk.") or name == "output.weight"):
+            continue
+        if len(dims) == 2:
+            key, n = (t, dims[1], dims[0]), 1
+        elif len(dims) == 3 and "_exps" in name:
+            key, n = (t, dims[1], dims[0]), used
+        else:
+            continue
+        shapes[key] = shapes.get(key, 0) + n
+    if "output.weight" not in names:
+        for name, t, dims in ts:
+            if name == "token_embd.weight" and len(dims) == 2:
+                shapes[(t, dims[1], dims[0])] = shapes.get((t, dims[1], dims[0]), 0) + 1
+    return shapes
+
+
+def cmd_moe_kernels(args):
+    """patch 0016: the 1080 Ti's block shapes for Qwen4's q8_0, q5_K and q6_K mat-vecs, each checked against the CPU and
+    timed on the model's own shapes; the fastest is kept in work/moe-kernel.json, then moe-time runs with and without it"""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    model = find_moe_model(args, work)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    if not cfg.get("cuda"):
+        die("this needs the CUDA build for the 1080 Ti")
+    env = lib_env(cfg)
+    nvcc = find_nvcc()
+    benv = dict(env)
+    if nvcc:
+        benv["PATH"] = str(Path(nvcc[0]).parent) + os.pathsep + benv.get("PATH", "")
+    tb = test_ops(work, bld, benv, args.jobs, logs)
+    say("\n  bringing the kernel test up to date")
+    rc, _ = run(["cmake", "--build", bld, "-j", str(args.jobs), "--target", "test-backend-ops"], env=benv, log=logs / "build-tests.log")
+    if rc != 0:
+        die(f"couldn't build test-backend-ops, see {logs / 'build-tests.log'}")
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    stop_ollama()
+    _, nv_cuda, _ = pick_devices(list_devices(bld / "bin", env)[0])
+    if not nv_cuda:
+        die("the 1080 Ti isn't visible to CUDA")
+    shapes = {k: c for k, c in moe_shapes(model).items() if k[0] in MOE_KERNEL_KEYS}
+    rows, chosen = [], {}
+    for t, key in MOE_KERNEL_KEYS.items():
+        ts = {k: c for k, c in shapes.items() if k[0] == t}
+        if not ts:
+            continue
+        spec = ",".join(f"{t}:{m}:{k}" for (_, m, k) in ts)
+        pat = (f"type_a={t},type_b=f32,m=({'|'.join(str(m) for m in sorted({m for _, m, _ in ts}))}),n=1,"
+               f"k=({'|'.join(str(k) for k in sorted({k for _, _, k in ts}))}),bs=\\[1,1\\],nr=\\[1,1\\]")
+        nbytes = sum(c * m * k * BPW[t] / 8 for (_, m, k), c in ts.items())
+        say(f"\n[moe-kernels] {t} on the 1080 Ti: {len(ts)} shapes, {nbytes / 1e9:.2f} GB per token across all layers")
+        res = {}
+        for c in range(0, DUO_CFGS + 1):
+            e = dict(env, DUO_MMV_SHAPES=spec, DUO_MMV_NS="1", **({key: str(c)} if c else {}))
+            row = {"type": t, "cfg": c}
+            if c:
+                rc, out = run([tb, "test", "-o", "MUL_MAT", "-b", nv_cuda["id"], "-p", pat], env=e, capture=True)
+                (logs / f"moe-kernels-check-{t}-{c}.log").write_text(out)
+                ok, bad = len(re.findall(r"MUL_MAT\(.*\):\s.*OK", out)), len(re.findall(r"MUL_MAT\(.*\):\s.*FAIL", out))
+                row["check"] = "ok" if ok and not bad else f"{bad} of {ok + bad} shapes wrong" if bad else "didn't run"
+                if row["check"] != "ok":
+                    say(f"     shape {c}: {row['check']}, skipped")
+                    rows.append(row)
+                    continue
+            rc, out = run([tb, "perf", "-o", "MUL_MAT", "-b", nv_cuda["id"], "-p", pat], env=e, capture=True)
+            (logs / f"moe-kernels-perf-{t}-{c}.log").write_text(out)
+            best = perf_rows(out)
+            miss = [k for k in ts if (t, k[1], 1, k[2]) not in best]
+            if miss:
+                row["check"] = row.get("check", "ok") + f", {len(miss)} shapes not timed"
+                rows.append(row)
+                say(f"     shape {c}: {len(miss)} shapes not timed, skipped")
+                continue
+            us = sum(cnt * best[(t, m, 1, k)] for (_, m, k), cnt in ts.items())
+            row.update(check=row.get("check", "ok"), ms=round(us / 1000, 3), gbs=round(nbytes / (us * 1e-6) / 1e9))
+            res[c] = row["ms"]
+            rows.append(row)
+            say(f"     {'llama.cpp own' if not c else f'shape {c} ({duo_cfg_desc(c)})'}: {row['ms']} ms, {row['gbs']} GB/s")
+        if 0 in res and len(res) > 1:
+            c_best = min((c for c in res if c), key=lambda c: res[c])
+            if res[c_best] < res[0] * 0.97:
+                chosen[key] = c_best
+    (work / "moe-kernel.json").write_text(json.dumps(chosen))
+    L = ["# The 1080 Ti's mat-vec block shapes for Qwen4 (patch 0016)", "",
+         f"Date: {time.strftime('%Y-%m-%d %H:%M')}. Every {', '.join(MOE_KERNEL_KEYS)} weight one written token multiplies by, "
+         "one token at a time, with llama.cpp's kernel test, summed over the whole model. Small weights fit in the 1080 Ti's "
+         "2.75 MB cache when timed alone, so their GB/s reads high; moe-time below is the real test.", "",
+         "| Weights | Block shape | Check | ms per token | GB/s |", "|---|---|---|---|---|"]
+    for r in rows:
+        label = "llama.cpp own" if not r["cfg"] else f"{r['cfg']}: {duo_cfg_desc(r['cfg'])}"
+        L.append(f"| {r['type']} | {label} | {r.get('check', 'ok')} | {r.get('ms', '-')} | {r.get('gbs', '-')} |")
+    L += ["", "Chosen: " + (", ".join(f"{k}={v} ({duo_cfg_desc(v)})" for k, v in chosen.items()) if chosen else
+                            "nothing beat llama.cpp's own by 3%") + ". Saved in work/moe-kernel.json, used only by moe-time."]
+    (ROOT / "moe-kernels-results.md").write_text("\n".join(L) + "\n")
+    say(f"\n  Kernel table: {ROOT / 'moe-kernels-results.md'}")
+    if chosen:
+        say("\n[moe-kernels] now Qwen4 itself, with and without the chosen shapes")
+        cmd_moe_time(args)
+    else:
+        say("Nothing to try in Qwen4 itself. Send me moe-kernels-results.md.")
+
+
+DUO_CFGS = 8
+DUO_CFG_SHAPES = {1: (1, 1), 2: (2, 1), 3: (4, 1), 4: (8, 1), 5: (1, 2), 6: (2, 2), 7: (4, 2), 8: (2, 4)}  # patch 0008's table
+
+
+def duo_cfg_desc(c):
+    w, r = DUO_CFG_SHAPES[c]
+    return f"{w} warp{'s' if w > 1 else ''} x {r} row{'s' if r > 1 else ''}"
+
+
 def cmd_moe_time(args):
     """where one written token's time goes for a 30-35B mixture-of-experts model on both cards, against what each card
     must read for it at its memory speed. Read-only: stops the engine while it runs and starts it again after"""
@@ -5518,8 +5657,8 @@ def cmd_moe_time(args):
     ctx = args.ctx if "--ctx" in sys.argv else 32768
     argv = ["--device", devices, "-c", str(ctx), "-np", "1"] + BASE + ["-ub", "512", "-b", "2048", "--fit", "on"]
     base_env = dict(env, DUO_FAST_HANDOFF="1", **kernel_env(work))
-    say(f"  {devices}, context {ctx // 1024}K, no drafter. Two loads of about two minutes each: each card's part of a "
-        "token, then each kernel on both cards.")
+    say(f"  {devices}, context {ctx // 1024}K, no drafter. Loads of about two minutes each: each card's part of a token "
+        "(with and without moe-kernels' block shapes, if it chose any), then each kernel on both cards.")
 
     def load(name, e):
         log = logs / f"moe-time-{name}.log"
@@ -5538,9 +5677,12 @@ def cmd_moe_time(args):
     t = load("timing", {"DUO_SPLIT_TIMING": "64"})
     if not t["ok"]:
         die(f"the model didn't run: {t.get('error')}. Log: {logs / 'moe-time-timing.log'}")
+    kpick = moe_kernel_env(work)  # patch 0016's shapes, if moe-kernels chose any: with them, then without again for the noise
+    tk = load("timing-shapes", dict(kpick, DUO_SPLIT_TIMING="64")) if kpick else None
+    t2 = load("timing-again", {"DUO_SPLIT_TIMING": "64"}) if kpick else None
     # CUDA graphs on the 1080 Ti (patch 0013) ran on Dec 21 and changed nothing: 2012 of 2048 steps were graphs, 7.4 ms either way.
     # So the 1080 Ti's time is in its kernels, and patch 0015 times each of them
-    p = load("kernels", {"GGML_VK_PERF_LOGGER": "1", "GGML_VK_PERF_LOGGER_FREQUENCY": str(MOE_FREQ),
+    p = load("kernels", {**kpick, "GGML_VK_PERF_LOGGER": "1", "GGML_VK_PERF_LOGGER_FREQUENCY": str(MOE_FREQ),
                          **({"DUO_CUDA_PERF": "1"} if nv and nv["id"].startswith("CUDA") else {})})
 
     n_layer = len(lay["layers"])
@@ -5609,7 +5751,8 @@ def cmd_moe_time(args):
         for cls, r in sorted(vk["classes"].items(), key=lambda kv: -kv[1]["ms"]):
             L.append(f"- {cls}: " + "; ".join(f"{n} {ms} ms ({c}x)" for n, ms, c in r["top"]))
     cu = moe_vk_perf(p["txt"], per_dev.get(nv["id"], {}).get("layers") if nv else None, lay["exp_tensors"],
-                     header="CUDA Timings", gbs_card=CARD_GBS["nvidia"]) if p["ok"] and nv else {}
+                     header="CUDA Timings", gbs_card=CARD_GBS["nvidia"],
+                     parts=tm.get(f"{nv['id']} parts", 1.0)) if p["ok"] and nv else {}
     if cu:
         cud = tm.get(nv["id"])
         L += ["", "## The 1080 Ti's kernels, per token", "",
@@ -5630,11 +5773,39 @@ def cmd_moe_time(args):
         blocks = re.findall(r"Vulkan Timings:\n(.*?)\nTotal time", p["txt"], re.S)
         L += ["", f"The Radeon's kernel timer printed {len(blocks)} reports, and none looked like a written token. "
               "The last one, for me to read:", "", "```"] + (blocks[-1].splitlines()[:40] if blocks else ["(none)"]) + ["```"]
+    ab = None
+    if kpick:
+        sp = lambda r: (r.get("decode") or {}).get("tps") if r and r.get("ok") else None
+        base = [x for x in (sp(t), sp(t2)) if x]
+        kt = sp(tk)
+        tkt = split_timing(tk["txt"]) if tk and tk["ok"] else {}
+        t2t = split_timing(t2["txt"]) if t2 and t2["ok"] else {}
+        noise = round(abs(base[0] - base[1]), 1) if len(base) == 2 else None
+        ref = sum(base) / len(base) if base else None
+        seen = bool(tk and re.search(r"duo (q8_0|q5_K|q6_K) mat-vec block shape", tk["txt"]))
+        win = bool(kt and ref and seen and kt > ref * 1.03 and (noise is None or kt - ref > noise))
+        cuid = nv["id"] if nv else "-"
+        ab = {"env": kpick, "base": base, "shapes": kt, "seen": seen, "noise": noise, "win": win}
+        L += ["", "## The 1080 Ti's new block shapes in Qwen4 (patch 0016)", "",
+              "Chosen by moe-kernels: " + ", ".join(f"{k}={v}" for k, v in kpick.items()) + ". The kernel table above was "
+              "timed with them on.", "",
+              "| Run | Writes tok/s | 1080 Ti ms per token |", "|---|---|---|",
+              f"| llama.cpp's own | {sp(t) or '-'} | {tm.get(cuid, '-')} |",
+              f"| new shapes | {kt or ('failed: ' + ' '.join(str((tk or {}).get('error', '')).split())[-120:])} | {tkt.get(cuid, '-')} |",
+              f"| llama.cpp's own, again | {sp(t2) or '-'} | {t2t.get(cuid, '-')} |", ""]
+        if not seen and tk and tk["ok"]:
+            L.append("The engine log doesn't show the new shapes in use: is the build up to date?")
+        elif win:
+            L.append(f"**The new shapes win: {round(ref, 1)} -> {kt} tok/s** (the two runs without them differed by {noise}). "
+                     "start-glimmer.sh and start-engine.sh are unchanged.")
+        else:
+            L.append(f"The new shapes don't beat llama.cpp's own by 3% and by more than the noise ({noise} tok/s).")
     report = ROOT / "moe-time-results.md"
     report.write_text("\n".join(L) + "\n")
     (work / "moe-time.json").write_text(json.dumps({"model": str(model), "layout": {k: v for k, v in lay.items() if k != "layers"},
                                                      "per_dev": per_dev, "timing": tm, "tps": tps, "vk": vk,
-                                                     "layer_devices": ldev, "how": ldev_how, "cuda_kernels": cu}, indent=1, default=str))
+                                                     "layer_devices": ldev, "how": ldev_how, "cuda_kernels": cu,
+                                                     "shapes_ab": ab}, indent=1, default=str))
     say(f"\n  Report: {report}\nDone. Send me moe-time-results.md.")
 
 
@@ -5690,6 +5861,7 @@ def main():
     pd.add_argument("state", choices=["on", "off"])
     cr = sub.add_parser("cache-reuse", help="reuse matching stretches of a new chat's prompt even after a difference near its start (0 = off)")
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
+    sub.add_parser("moe-kernels", help="the 1080 Ti's block shapes for Qwen4's q8_0, q5_K and q6_K weights (patch 0016), checked and timed, then moe-time with and without them")
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
     sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
@@ -5774,6 +5946,8 @@ def main():
         cmd_checkpoints(args)
     elif args.cmd == "prompt-diff":
         cmd_prompt_diff(args)
+    elif args.cmd == "moe-kernels":
+        cmd_moe_kernels(args)
     elif args.cmd == "moe-time":
         cmd_moe_time(args)
     elif args.cmd == "glimmer-baseline":
