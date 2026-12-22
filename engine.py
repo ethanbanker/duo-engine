@@ -5228,6 +5228,13 @@ def cmd_check_fix(args):
     plan.append(("d6", "drafting 6", set_opt(base, "--spec-draft-n-max", "6"), {}))
     if shape_env:
         plan.append(("d6-fix", "drafting 6, the 1080 Ti's new block shapes", set_opt(base, "--spec-draft-n-max", "6"), {"DUO_MMVQ_SHAPE": shape_env}))
+    # Betelgeuse (Dec 21) gets 5.3-5.7 tokens per check on Glimmer by letting the drafter propose 7 or 15 by its own
+    # confidence. llama.cpp's --spec-draft-p-min does the same kind of cut (it stops a draft at the first token the
+    # drafter is less sure of than P); it has been 0 (off) here. Drafting up to 12, with patch 0014 for the long checks:
+    wide = dict({"DUO_VK_MMV_COLS": "16"}, **({"DUO_MMVQ_SHAPE": shape_env} if shape_env else {}))
+    for pm in ("0.3", "0.6"):
+        plan.append((f"d12-p{pm[2:]}", f"drafting up to 12, cut where the drafter is under {pm} sure, patch 0014",
+                     set_opt(set_opt(base, "--spec-draft-n-max", "12"), "--spec-draft-p-min", pm), wide))
     plan.append(("now-again", "start-glimmer.sh again, for the noise", base, {}))
     rows = []
     for name, desc, argv, venv in plan:
@@ -5259,7 +5266,9 @@ def cmd_check_fix(args):
             win = max(cand, key=tps)
     if win:
         shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-fix.sh")
-        write_glimmer_start({"name": win["name"], "desc": win["desc"], "argv": win["argv"], "env": cur["env"]}, bin_dir, gmodel, cfg)
+        write_glimmer_start({"name": win["name"], "desc": win["desc"], "argv": win["argv"],
+                             "env": dict(cur["env"], **{k: v for k, v in win["venv"].items() if k != "DUO_MMVQ_SHAPE"})},
+                            bin_dir, gmodel, cfg)
         save_kernel_choice(work, {"DUO_MMVQ_SHAPE": win["venv"]["DUO_MMVQ_SHAPE"]} if win["venv"].get("DUO_MMVQ_SHAPE") else {},
                            ("DUO_MMVQ_SHAPE",))
     (work / "check-fix.json").write_text(json.dumps({"sweep": sweep, "chosen": {f"{t}:{n}": c for (t, n), c in chosen.items()},
@@ -6040,7 +6049,7 @@ def main():
     sub.add_parser("moe-kernels", help="the 1080 Ti's block shapes for Qwen4's q8_0, q5_K and q6_K weights (patch 0016), checked and timed, then moe-time with and without them")
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
-    sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them")
+    sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them, and drafting up to 12 cut by the drafter's confidence")
     sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
     ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patch 0014's one-read kernel for 9-16 on the Radeon, then Glimmer drafting 4/6/8/12")
     ccp.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
