@@ -5178,6 +5178,186 @@ def cmd_check_time(args):
     say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
 
 
+CM_SHAPES = ((4, 32), (4, 16), (4, 64), (2, 64), (1, 32))  # (subgroups of 32, rows per subgroup) for patch 0020
+
+
+def cmd_check_cm(args):
+    """patch 0020: does the Radeon's matrix-core check make 16 positions cost about what 1 does? Checks the kernel
+    against the CPU at each workgroup shape, times every Glimmer weight shape at 1-16 positions against today's kernels,
+    then runs Glimmer drafting 4, 8, 12 and 15 with it. Switches start-glimmer.sh only on a 5% win over both of
+    today's runs with no fewer tool calls."""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    nvcc = find_nvcc() if cfg.get("cuda") else None
+    benv = dict(env)
+    if nvcc:
+        benv["PATH"] = str(Path(nvcc[0]).parent) + os.pathsep + benv.get("PATH", "")
+    tb = test_ops(work, bld, benv, args.jobs, logs)
+    say("\n  bringing the kernel test up to date")
+    rc, _ = run(["cmake", "--build", bld, "-j", str(args.jobs), "--target", "test-backend-ops"], env=benv, log=logs / "build-tests.log")
+    if rc != 0:
+        die(f"couldn't build test-backend-ops, see {logs / 'build-tests.log'}")
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    shapes = {k: v for k, v in matmul_shapes(gmodel).items() if k[0] in ("q4_K", "q5_K", "q6_K")}
+    other = {k: v for k, v in matmul_shapes(gmodel).items() if k not in shapes}
+    if not shapes:
+        die(f"couldn't read the weight shapes from {gmodel}")
+    say(f"\n[check-cm] {gmodel.name}: {sum(shapes.values())} q4_K, q5_K and q6_K weights in {len(shapes)} shapes"
+        + (f" ({sum(other.values())} other weights stay on today's kernels)" if other else ""))
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    if not amd:
+        die("the Radeon isn't visible to the engine")
+    spec = ",".join(f"{t}:{m}:{k}" for (t, m, k) in shapes)
+    tnames = sorted({t for (t, _, _) in shapes})
+    ms = sorted({m for (_, m, _) in shapes})
+    ks = sorted({k for (_, _, k) in shapes})
+    pat_for = lambda ns: (f"type_a=({'|'.join(tnames)}),type_b=f32,m=({'|'.join(map(str, ms))}),n=({'|'.join(map(str, ns))}),"
+                          f"k=({'|'.join(map(str, ks))}),bs=\\[1,1\\],nr=\\[1,1\\]")
+    kenv = kernel_env(work)
+    all_n = list(range(1, 17))
+    cm_env = lambda sg, rows: {"DUO_VK_MMV_COLS": "16", "DUO_VK_CM": "2", "DUO_VK_CM_SG": str(sg), "DUO_VK_CM_ROWS": str(rows)}
+
+    # 1. the matrix-core check against the CPU, at each workgroup shape
+    say("\n[check-cm] patch 0020 on the Radeon against the CPU")
+    cns = [2, 5, 8, 9, 12, 16]
+    cm_ok, made, n_ok, n_bad = {}, False, 0, 0
+    for sg, rows in CM_SHAPES:
+        e = dict(env, **kenv, **cm_env(sg, rows), DUO_MMV_SHAPES=spec, DUO_MMV_NS=",".join(map(str, cns)))
+        rc, out = run([tb, "test", "-o", "MUL_MAT", "-b", amd["id"], "-p", pat_for(cns)], env=e, capture=True)
+        (logs / f"check-cm-correct-{sg}x{rows}.log").write_text(out)
+        made = made or "matrix-core check pipelines made" in out
+        ok = len(re.findall(r"MUL_MAT\(.*\):\s.*OK", out))
+        bad = len(re.findall(r"MUL_MAT\(.*\):\s.*FAIL", out))
+        cm_ok[(sg, rows)] = ok > 0 and bad == 0 and "matrix-core check pipelines made" in out
+        n_ok, n_bad = n_ok + ok, n_bad + bad
+        say(f"     {sg} subgroups x {rows} rows: {ok} match the CPU, {bad} don't")
+    if not made:
+        say(f"     the Radeon's driver didn't offer 16x16x16 matrix cores in waves of 32, so patch 0020 never ran. See {logs}/check-cm-correct-4x32.log")
+
+    # 2. time every shape at 1-16 positions: today's kernels (patch 0014 above 8) and each correct matrix-core shape
+    variants = [("today", "today's kernels (patch 0014 for 9-16 positions)", {"DUO_VK_MMV_COLS": "16"}, all_n)]
+    for (sg, rows), ok in cm_ok.items():
+        if ok:
+            variants.append((f"cm-{sg}x{rows}", f"patch 0020, {sg} subgroups x {rows} rows", cm_env(sg, rows), all_n[1:]))
+    cards = [(amd, "amd", "7800 XT", variants)]
+    if nv_cuda:
+        cards.append((nv_cuda, "nvidia", "1080 Ti", [("today", "the engine's 1080 Ti kernels", {}, all_n)]))
+    table = {}
+    for dev, kind, label, vs in cards:
+        for vname, vdesc, venv, ns in vs:
+            say(f"\n[check-cm] {label}, {vdesc}: every shape at {ns[0]}-{ns[-1]} positions")
+            e = dict(env, **kenv, **venv, DUO_MMV_SHAPES=spec, DUO_MMV_NS=",".join(map(str, ns)))
+            rc, out = run([tb, "perf", "-o", "MUL_MAT", "-b", dev["id"], "-p", pat_for(ns)], env=e, capture=True)
+            (logs / f"check-cm-{kind}-{vname}.log").write_text(out)
+            best = perf_rows(out)
+            per_n = {}
+            for n in ns:
+                tot, miss = 0.0, 0
+                for (t, m, k), c in shapes.items():
+                    us = best.get((t, m, n, k))
+                    if us is None:
+                        miss += 1
+                        continue
+                    tot += c * us
+                if miss == 0:
+                    per_n[n] = round(tot / 1000, 2)
+            table[(label, vname)] = per_n
+            one = table.get((label, "today"), {}).get(1)
+            say("     " + ("  ".join(f"n{n} {v} ms" + (f" ({v / one:.2f}x)" if one else "") for n, v in per_n.items())
+                           if per_n else f"no results; see {logs / f'check-cm-{kind}-{vname}.log'}"))
+
+    # 3. Glimmer with the fastest correct shape over 5-16 positions
+    cms = {v: t for (lab, v), t in table.items() if lab == "7800 XT" and v.startswith("cm-") and all(n in t for n in range(5, 17))}
+    best_cm = min(cms, key=lambda v: sum(cms[v][n] for n in range(5, 17))) if cms else None
+    genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    base = set_opt(cur["argv"], "-lv", "4")
+    plan = [("d4", "drafting 4 (start-glimmer.sh now)", base, {})]
+    if best_cm:
+        sg, rows = best_cm.split("-")[1].split("x")
+        venv = cm_env(sg, rows)
+        for n in (4, 8, 12, 15):
+            plan.append((f"d{n}-cm", f"drafting {n}, patch 0020 ({best_cm})", set_opt(base, "--spec-draft-n-max", str(n)), venv))
+    plan.append(("d4-again", "drafting 4 (start-glimmer.sh) again, for the noise", base, {}))
+    rows_ = []
+    for name, desc, argv, venv in ([] if args.kernels_only or not best_cm else plan):
+        r = quick_probe(name, desc, argv, dict(genv, **venv), bin_dir, gmodel, logs, args.scale, amd["id"], extra=gextra,
+                        prefix="cm", while_up=lambda: card_mem(main_nv["uuid"] if main_nv else None))
+        if r.get("ok"):
+            try:
+                with Server(bin_dir, gmodel, argv, dict(genv, **venv), logs / f"cm-{name}-agent.log") as s_:
+                    r["tools"] = tool_call_check(s_.url, gextra)
+                    r["agent"] = agent_task(s_.url, gextra)
+            except Exception as e:
+                r["agent_error"] = str(e)[-300:]
+            txt = (logs / f"cm-{name}.log").read_text(errors="replace")
+            r["mean_len"] = mean_len(txt)
+            th = (r.get("think") or {}).get("tps")
+            if th and r["mean_len"]:
+                r["check_ms"] = round(1000 * r["mean_len"] / th, 1)
+            say(f"     kept per check {r['mean_len']}; one check about {r.get('check_ms')} ms")
+        rows_.append(r)
+
+    tps = lambda r: (r.get("think") or {}).get("tps") or 0
+    ref = [r for r in rows_ if r["name"] in ("d4", "d4-again") and r.get("ok")]
+    win = None
+    if ref:
+        bar = max(tps(r) for r in ref) * 1.05
+        cand = [r for r in rows_ if r["name"] not in ("d4", "d4-again") and r.get("ok") and tps(r) >= bar
+                and (r.get("tools") or {}).get("score", 0) >= max((x.get("tools") or {}).get("score", 0) for x in ref)
+                and (r.get("agent") or {}).get("ok")]
+        if cand:
+            win = max(cand, key=tps)
+    if win:
+        shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-cm.sh")
+        venv = dict(next(v for n, _, _, v in plan if n == win["name"]))
+        write_glimmer_start({"name": win["name"], "desc": win["desc"], "argv": win["argv"], "env": dict(cur["env"], **venv)},
+                            bin_dir, gmodel, cfg)
+    (work / "check-cm.json").write_text(json.dumps({"table": {f"{a}|{b}": v for (a, b), v in table.items()}, "rows": rows_,
+                                                   "cm_ok": {f"{a}x{b}": v for (a, b), v in cm_ok.items()}}, indent=1, default=str))
+    L = ["# The Radeon's matrix-core check (patch 0020)", "", f"Model: {gmodel.name}, its {sum(shapes.values())} q4_K, q5_K and q6_K "
+         "weights. Each row is every one of those weights multiplied once at n positions, on one card as if it held them all (ms), "
+         "and how that compares to one position today. A check of 15 drafted tokens is 16 positions.", "",
+         "| card, kernels | " + " | ".join(f"n={n}" for n in all_n) + " |", "|---|" + "---|" * len(all_n)]
+    for (label, vname), per_n in table.items():
+        one = table.get((label, "today"), {}).get(1)
+        L.append(f"| {label}, {vname} | " + " | ".join((f"{per_n[n]} ({per_n[n] / one:.2f}x)" if one else str(per_n[n])) if n in per_n else ""
+                                                   for n in all_n) + " |")
+    L += ["", f"Patch 0020 against the CPU: {n_ok} shape checks match, {n_bad} don't." + ("" if made else
+          " The driver didn't offer the matrix cores this kernel needs, so it never ran."), ""]
+    if rows_:
+        L += ["## Glimmer, both cards, thinking on", "", "| setting | tok/s (thinking) | tok/s (JSON) | kept per check | one check | tool calls | coding task |",
+              "|---|---|---|---|---|---|---|"]
+        for r in rows_:
+            if not r.get("ok"):
+                L.append(f"| {r['desc']} | failed: {str(r.get('error', ''))[:80]} | | | | | |")
+                continue
+            L.append(f"| {r['desc']} | {(r.get('think') or {}).get('tps')} | {(r.get('json') or {}).get('tps')} | {r.get('mean_len')} | "
+                     f"{r.get('check_ms')} ms | {(r.get('tools') or {}).get('score', '-')}/{(r.get('tools') or {}).get('of', '-')} | "
+                     + (f"{r['agent'].get('seconds')} s, {'passed' if r['agent'].get('ok') else 'failed'}" if r.get("agent")
+                        else str(r.get("agent_error", ""))[:60]) + " |")
+        L += ["", (f"start-glimmer.sh now runs **{win['desc']}**. The old one is start-glimmer-before-cm.sh." if win else
+                   "Nothing beat drafting 4 by 5% on both of its runs, so start-glimmer.sh is unchanged.")]
+    elif not args.kernels_only:
+        L += ["No matrix-core shape passed the CPU check, so Glimmer wasn't run with it and start-glimmer.sh is unchanged."]
+    out = ROOT / "check-cm-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. Send me that file.")
+
+
 def cmd_check_fix(args):
     """the 1080 Ti's mat-vec block shapes for 2-8 positions, per weight type (patch 0017), chosen by timing every Glimmer
     weight shape and checked against the CPU; then Glimmer drafting 4 and 6 with and without them, with the drafter's
@@ -6331,6 +6511,8 @@ def main():
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
     sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them, and drafting up to 12 cut by the drafter's confidence")
+    cmp_ = sub.add_parser("check-cm", help="patch 0020: the Radeon's matrix-core check of up to 16 positions against the CPU and today's kernels, then Glimmer drafting 4-15 with it")
+    cmp_.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
     sub.add_parser("tree-probe", help="what a tree of the drafter's guesses would keep against a single line, from Glimmer's real replies (patch 0019)")
     sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
     ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patches 0014 and 0018 on the Radeon, then Glimmer with the fastest")
@@ -6360,7 +6542,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe", "check-cm"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -6428,6 +6610,8 @@ def main():
         cmd_check_fix(args)
     elif args.cmd == "tree-probe":
         cmd_tree_probe(args)
+    elif args.cmd == "check-cm":
+        cmd_check_cm(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":
