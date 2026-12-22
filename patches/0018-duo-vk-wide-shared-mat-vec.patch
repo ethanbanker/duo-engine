@@ -1,0 +1,257 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 8b093df8f..205f9509c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -929,6 +929,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
+     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
++    // duo engine (patch 0018): the wide mat-vec for checks of many positions, K-quants x q8_1
++    vk_pipeline pipeline_duo_wide_q8_1[GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+ 
+     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 43c9c6eb8..534397434 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1823,6 +1823,32 @@ static uint32_t ggml_vk_duo_mmv_cols() {
+     return cols;
+ }
+ 
++// duo engine (patch 0018): DUO_VK_WIDE=N sends q4_K, q5_K and q6_K mat-vecs of N or more positions to the wide mat-vec
++// (each subgroup its own rows, activations shared through shared memory); DUO_VK_WIDE_SG subgroups per workgroup
++// (2, 4 or 8, default 4) and DUO_VK_WIDE_ROWS rows per subgroup (1, 2, 4 or 8, default 4)
++struct duo_vk_wide_cfg { uint32_t min_cols, sg, rows; };
++static const duo_vk_wide_cfg & duo_vk_wide() {
++    static const duo_vk_wide_cfg c = [] {
++        const auto rd = [](const char * name, int def) { const char * v = getenv(name); return v && *v ? atoi(v) : def; };
++        duo_vk_wide_cfg r;
++        const int m = rd("DUO_VK_WIDE", 0);
++        r.min_cols = (m >= 1 && m <= (int) mul_mat_vec_max_cols) ? (uint32_t) m : 0;
++        const int sg = rd("DUO_VK_WIDE_SG", 4);
++        r.sg = (sg == 1 || sg == 2 || sg == 4 || sg == 8) ? (uint32_t) sg : 4;
++        const int rows = rd("DUO_VK_WIDE_ROWS", 4);
++        r.rows = (rows == 1 || rows == 2 || rows == 4 || rows == 8) ? (uint32_t) rows : 4;
++        if (r.min_cols) {
++            GGML_LOG_INFO("duo vk: wide mat-vec from %u positions, %u subgroups x %u rows per workgroup\n", r.min_cols, r.sg, r.rows);
++        }
++        return r;
++    }();
++    return c;
++}
++
++static bool duo_vk_wide_type(ggml_type t) {
++    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
++}
++
+ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
+     return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : ggml_vk_duo_mmv_cols();
+ }
+@@ -3956,6 +3982,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {duo_wg_int, rows, i+1},
+                                             1, true, use_subgroups, duo_sg_int);
+                 }
++
++                // duo engine (patch 0018): the wide mat-vec, one per type and number of positions (it needs subgroup adds)
++                if (w == DMMV_WG_SIZE_SUBGROUP && use_subgroups && duo_vk_wide().min_cols && i + 1 >= duo_vk_wide().min_cols) {
++                    const auto & wc = duo_vk_wide();
++                    const struct { ggml_type type; const char * name; size_t len; const char * data; } wide[] = {
++                        {GGML_TYPE_Q4_K, "mul_mat_vec_q4_k_q8_1_f32_duo_wide", mul_mat_vec_q4_k_q8_1_f32_duo_wide_len, mul_mat_vec_q4_k_q8_1_f32_duo_wide_data},
++                        {GGML_TYPE_Q5_K, "mul_mat_vec_q5_k_q8_1_f32_duo_wide", mul_mat_vec_q5_k_q8_1_f32_duo_wide_len, mul_mat_vec_q5_k_q8_1_f32_duo_wide_data},
++                        {GGML_TYPE_Q6_K, "mul_mat_vec_q6_k_q8_1_f32_duo_wide", mul_mat_vec_q6_k_q8_1_f32_duo_wide_len, mul_mat_vec_q6_k_q8_1_f32_duo_wide_data},
++                    };
++                    for (const auto & sh : wide) {
++                        ggml_vk_create_pipeline(device, device->pipeline_duo_wide_q8_1[sh.type][i], sh.name, sh.len, sh.data, "main",
++                                                mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {wc.rows * wc.sg, 1, 1},
++                                                {subgroup_size_int * wc.sg, wc.rows, i + 1, wc.sg}, 1, true, true, subgroup_size_int);
++                    }
++                }
+             }
+         }
+ 
+@@ -7069,6 +7110,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+             return nullptr;
+     }
+ 
++    if (b_type == GGML_TYPE_Q8_1 && duo_vk_wide().min_cols && num_cols >= duo_vk_wide().min_cols && duo_vk_wide_type(a_type) &&
++        ctx->device->pipeline_duo_wide_q8_1[a_type][num_cols - 1]) {
++        return ctx->device->pipeline_duo_wide_q8_1[a_type][num_cols - 1];
++    }
++
+     // heuristic to choose workgroup size
+     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+@@ -8484,6 +8530,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         return false;
+     }
+ 
++    // duo engine (patch 0018): the wide mat-vec is an integer dot kernel, so its types take that path when it applies
++    if (duo_vk_wide().min_cols && n >= duo_vk_wide().min_cols && duo_vk_wide_type(src0_type) && device->integer_dot_product) {
++        return true;
++    }
++
+     // q6_k only has 2-byte alignment which makes it somewhat problematic,
+     // using MMVQ is only a win on Intel.
+     // duo engine: DUO_VK_MMVQ_Q6=1 lets q6_k (on Qwen4 the 248K-row lm head) take the integer dot path on other GPUs too
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_duo_wide.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_duo_wide.comp
+new file mode 100644
+index 000000000..05375b333
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_duo_wide.comp
+@@ -0,0 +1,140 @@
++#version 450
++
++// duo engine (patch 0018): mat-vec for checks of many positions (a drafter check of 2-16 tokens), K-quants against
++// q8_1 activations with integer dot products. llama.cpp's mat-vec has every thread of a workgroup work on the same few
++// rows, so each workgroup re-reads all positions' activations from cache for only those rows; at 16 positions that
++// activation traffic is several times the weights' own. Here each subgroup takes its own NUM_ROWS rows, the
++// workgroup's SG_COUNT subgroups share one copy of the activations in shared memory, and each workgroup covers
++// SG_COUNT * NUM_ROWS rows. Weights are still read once, by the subgroup that owns the row.
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++#define MMQ
++#define B_TYPE block_q8_1_x4
++#define USE_SUBGROUP_ADD_NO_SHMEM 1
++
++#include "mul_mat_vec_base.glsl"
++
++layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++
++layout (constant_id = 3) const uint SG_COUNT = 4;
++
++#if defined(DATA_A_QUANT_K)
++#define K_PER_ITER 16
++#else
++#error the wide mat-vec takes K-quants only
++#endif
++
++uint a_offset, b_offset, d_offset;
++
++int32_t cache_b_qs[K_PER_ITER / 4];
++vec2 cache_b_ds;
++
++#include "mul_mat_vecq_funcs.glsl"
++
++// one chunk of K for every position: SG_SIZE * K_PER_ITER values, as q8_1 (32 values to a block: 8 words and d, s)
++const uint SG_SIZE = BLOCK_SIZE / SG_COUNT;
++const uint CHUNK = SG_SIZE * K_PER_ITER;
++const uint CHUNK_BLOCKS = CHUNK / 32;
++shared int32_t sh_qs[NUM_COLS * CHUNK_BLOCKS * 8];
++shared vec2 sh_ds[NUM_COLS * CHUNK_BLOCKS];
++
++void main() {
++    const uint tid = gl_LocalInvocationID.x;
++    const uint sg = tid / SG_SIZE;
++    const uint lane = tid % SG_SIZE;
++    const uint wg = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z;
++    const uint first_row = (wg * SG_COUNT + sg) * NUM_ROWS;
++
++    get_offsets(a_offset, b_offset, d_offset);
++    a_offset *= QUANT_K / QUANT_K_Q8_1;
++    b_offset /= QUANT_K_Q8_1;
++
++    // rows past the end still take part in loading and in the barriers, and store nothing
++    const uint num_rows = first_row >= p.stride_d ? 0 : min(NUM_ROWS, p.stride_d - first_row);
++
++    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++            temp[j][n] = FLOAT_TYPE(0.0f);
++        }
++    }
++
++    const uint b_qs_idx = lane % (32 / K_PER_ITER);
++
++    for (uint chunk = 0; chunk < p.ncols; chunk += CHUNK) {
++        // every position's activations for this chunk, into shared memory, by the whole workgroup
++        barrier();
++        [[unroll]] for (uint e0 = 0; e0 < NUM_COLS * CHUNK_BLOCKS * 8; e0 += BLOCK_SIZE) {
++            const uint e = e0 + tid;
++            if (e < NUM_COLS * CHUNK_BLOCKS * 8) {
++                const uint j = e / (CHUNK_BLOCKS * 8);
++                const uint r = e % (CHUNK_BLOCKS * 8);
++                const uint blk = r / 8;
++                const uint w = r % 8;
++                const uint col = chunk + blk * 32;
++                int32_t v = 0;
++                if (col < p.ncols) {
++                    const uint b_block_idx = (j * p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
++                    v = data_b[b_block_idx / 4].qs[(b_block_idx % 4) * 8 + w];
++                }
++                sh_qs[e] = v;
++            }
++        }
++        [[unroll]] for (uint e0 = 0; e0 < NUM_COLS * CHUNK_BLOCKS; e0 += BLOCK_SIZE) {
++            const uint e = e0 + tid;
++            if (e < NUM_COLS * CHUNK_BLOCKS) {
++                const uint j = e / CHUNK_BLOCKS;
++                const uint blk = e % CHUNK_BLOCKS;
++                const uint col = chunk + blk * 32;
++                vec2 v = vec2(0.0f);
++                if (col < p.ncols) {
++                    const uint b_block_idx = (j * p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
++                    v = vec2(data_b[b_block_idx / 4].ds[b_block_idx % 4]);
++                }
++                sh_ds[e] = v;
++            }
++        }
++        barrier();
++
++        const uint col = chunk + lane * K_PER_ITER;
++        if (col < p.ncols && num_rows > 0) {
++            a_tile a_tiles[NUM_ROWS];
++            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++                const uint row = n < num_rows ? first_row + n : first_row;
++                a_tiles[n] = load_a_tile((row * p.ncols + col) / QUANT_K_Q8_1 + a_offset, b_qs_idx);
++            }
++            const uint blk = (lane * K_PER_ITER) / 32;
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                const uint base = (j * CHUNK_BLOCKS + blk) * 8 + b_qs_idx * 4;
++                cache_b_qs[0] = sh_qs[base    ];
++                cache_b_qs[1] = sh_qs[base + 1];
++                cache_b_qs[2] = sh_qs[base + 2];
++                cache_b_qs[3] = sh_qs[base + 3];
++                cache_b_ds = sh_ds[j * CHUNK_BLOCKS + blk];
++                [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++                    temp[j][n] += dot_a_tile(a_tiles[n]);
++                }
++            }
++        }
++    }
++
++    // each subgroup sums its own rows and stores them
++    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++            temp[j][n] = subgroupAdd(temp[j][n]);
++        }
++    }
++    if (lane == 0) {
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
++                if (n < num_rows) {
++                    store_output(j, n, d_offset, first_row, temp[j][n]);
++                }
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 73252110b..869dba9a9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -496,6 +496,10 @@ void process_shaders() {
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
++            if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k") {
++                // duo engine (patch 0018): the wide mat-vec for checks of many positions
++                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_duo_wide", "mul_mat_vecq_duo_wide.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
++            }
+             if (tname == "q4_k") {
+                 // duo engine: q4_K mat-vec with 16-byte weight loads
+                 string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_duo", "mul_mat_vec_q4k_duo.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));

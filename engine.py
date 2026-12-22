@@ -4914,6 +4914,18 @@ def cmd_check_cost(args):
     n_ok = len(re.findall(r"MUL_MAT\(.*\):\s.*OK", out))
     n_bad = len(re.findall(r"MUL_MAT\(.*\):\s.*FAIL", out))
     wide_ok = n_ok > 0 and n_bad == 0
+    # patch 0018's shared-activation kernel, at each workgroup shape the timing below tries
+    shared_ok = {}
+    for sg, rows in ((4, 4), (8, 4), (4, 8), (8, 2), (2, 4)):
+        e = dict(cenv, DUO_VK_WIDE="2", DUO_VK_WIDE_SG=str(sg), DUO_VK_WIDE_ROWS=str(rows))
+        rc, out = run([tb, "test", "-o", "MUL_MAT", "-b", amd["id"], "-p", pat_for(cns)], env=e, capture=True)
+        (logs / f"check-cost-correct-shared-{sg}x{rows}.log").write_text(out)
+        ok = len(re.findall(r"MUL_MAT\(.*\):\s.*OK", out))
+        bad = len(re.findall(r"MUL_MAT\(.*\):\s.*FAIL", out))
+        shared_ok[f"shared-{sg}x{rows}"] = ok > 0 and bad == 0
+        n_ok += ok
+        n_bad += bad
+        say(f"     patch 0018, {sg} subgroups x {rows} rows: {ok} match the CPU, {bad} don't")
     say(f"     {n_ok} shapes match the CPU, {n_bad} don't" + ("" if wide_ok else f": the wide kernel stays off. See {logs / 'check-cost-correct.log'}"))
 
     # 2. time every shape at 1-16 positions: stock, wide, and wide with fewer q4_K rows per workgroup
@@ -4923,6 +4935,11 @@ def cmd_check_cost(args):
                      ("wide-rows1", "wide, 1 q4_K row per workgroup", {"DUO_VK_MMV_COLS": "16", "DUO_VK_Q4K_ROWSN": "1"}, all_n[1:]),
                      ("wide-rows4", "wide, 4 q4_K rows per workgroup", {"DUO_VK_MMV_COLS": "16", "DUO_VK_Q4K_ROWSN": "4"}, all_n[1:]),
                      ("wide-q6dot", "wide, q6_K on the integer dot path too", {"DUO_VK_MMV_COLS": "16", "DUO_VK_MMVQ_Q6": "1"}, all_n[1:])]
+        # patch 0018: each subgroup its own rows, the positions' activations shared through shared memory
+        for sg, rows in ((4, 4), (8, 4), (4, 8), (8, 2), (2, 4)):
+            variants.append((f"shared-{sg}x{rows}", f"patch 0018, {sg} subgroups x {rows} rows share the activations",
+                             {"DUO_VK_MMV_COLS": "16", "DUO_VK_WIDE": "2", "DUO_VK_WIDE_SG": str(sg), "DUO_VK_WIDE_ROWS": str(rows)},
+                             all_n[1:]))
     cards = [(amd, "amd", "7800 XT", variants)]
     if nv_cuda:
         cards.append((nv_cuda, "nvidia", "1080 Ti", [("stock", "the engine's 1080 Ti kernels", {}, all_n)]))
@@ -4930,6 +4947,8 @@ def cmd_check_cost(args):
     raw = []
     for dev, kind, label, vs in cards:
         for vname, vdesc, venv, ns in vs:
+            if vname.startswith("shared-") and not shared_ok.get(vname):
+                continue
             say(f"\n[check-cost] {label}, {vdesc}: every shape at {ns[0]}-{ns[-1]} positions")
             e = dict(env, **kenv, **venv, DUO_MMV_SHAPES=spec, DUO_MMV_NS=",".join(map(str, ns)))
             rc, out = run([tb, "perf", "-o", "MUL_MAT", "-b", dev["id"], "-p", pat_for(ns)], env=e, capture=True)
@@ -4958,12 +4977,22 @@ def cmd_check_cost(args):
     genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
     gextra = dict(WORKER_THINKING, reasoning_effort="medium")
     base = set_opt(cur["argv"], "-lv", "4")
-    plan = [("d4", "drafting 4 (start-glimmer.sh now)", base, {}),
-            ("d6", "drafting 6", set_opt(base, "--spec-draft-n-max", "6"), {}),
-            ("d8", "drafting 8, stock kernels", set_opt(base, "--spec-draft-n-max", "8"), {})]
+    # Dec 21's run already measured drafting 6, 8 and 12 with llama.cpp's kernels and patch 0014: here only today's
+    # setup, patch 0014 at drafting 8 for reference, and patch 0018
+    plan = [("d4", "drafting 4 (start-glimmer.sh now)", base, {})]
     if wide_ok:
-        plan += [("d8-wide", "drafting 8, patch 0014 on the Radeon", set_opt(base, "--spec-draft-n-max", "8"), {"DUO_VK_MMV_COLS": "16"}),
-                 ("d12-wide", "drafting 12, patch 0014 on the Radeon", set_opt(base, "--spec-draft-n-max", "12"), {"DUO_VK_MMV_COLS": "16"})]
+        plan.append(("d8-wide", "drafting 8, patch 0014 on the Radeon", set_opt(base, "--spec-draft-n-max", "8"), {"DUO_VK_MMV_COLS": "16"}))
+    # the fastest shared-activation shape over 5-16 positions, against today's kernel at drafting 4 and wider
+    shared = {v: t for (lab, v), t in table.items() if lab == "7800 XT" and v.startswith("shared-") and all(n in t for n in range(5, 17))}
+    best_shared = min(shared, key=lambda v: sum(shared[v][n] for n in range(5, 17))) if shared else None
+    if best_shared:
+        sg, rows = best_shared.split("-")[1].split("x")
+        senv = {"DUO_VK_MMV_COLS": "16", "DUO_VK_WIDE": "2", "DUO_VK_WIDE_SG": sg, "DUO_VK_WIDE_ROWS": rows}
+        plan += [("d4-shared", f"drafting 4, patch 0018 ({best_shared})", base, senv),
+                 ("d8-shared", f"drafting 8, patch 0018 ({best_shared})", set_opt(base, "--spec-draft-n-max", "8"), senv),
+                 ("d12-shared-p3", f"drafting up to 12, cut under 0.3 sure, patch 0018 ({best_shared})",
+                  set_opt(set_opt(base, "--spec-draft-n-max", "12"), "--spec-draft-p-min", "0.3"), senv)]
+    plan.append(("d4-again", "drafting 4 (start-glimmer.sh) again, for the noise", base, {}))
     rows = []
     for name, desc, argv, venv in ([] if args.kernels_only else plan):
         r = quick_probe(name, desc, argv, dict(genv, **venv), bin_dir, gmodel, logs, args.scale, amd["id"], extra=gextra,
@@ -4984,6 +5013,21 @@ def cmd_check_cost(args):
             say(f"     kept per check {r['mean_len']}; one check about {r.get('check_ms')} ms")
         rows.append(r)
 
+    tps = lambda r: (r.get("think") or {}).get("tps") or 0
+    ref = [r for r in rows if r["name"] in ("d4", "d4-again") and r.get("ok")]
+    win = None
+    if ref:
+        bar = max(tps(r) for r in ref) * 1.05
+        cand = [r for r in rows if r["name"] not in ("d4", "d4-again") and r.get("ok") and tps(r) >= bar
+                and (r.get("tools") or {}).get("score", 0) >= max((x.get("tools") or {}).get("score", 0) for x in ref)]
+        if cand:
+            win = max(cand, key=tps)
+    if win:
+        shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-cost.sh")
+        venv = dict(next(v for n, _, _, v in plan if n == win["name"]))
+        write_glimmer_start({"name": win["name"], "desc": win["desc"], "argv": win["argv"], "env": dict(cur["env"], **venv)},
+                            bin_dir, gmodel, cfg)
+        save_kernel_choice(work, {}, ())
     (work / "check-cost.json").write_text(json.dumps({"shapes": [[t, m, k, c] for (t, m, k), c in shapes.items()],
                                                       "table": {f"{a}|{b}": v for (a, b), v in table.items()},
                                                       "raw": raw, "rows": rows, "wide_ok": wide_ok}, indent=1, default=str))
@@ -4995,7 +5039,7 @@ def cmd_check_cost(args):
         one = per_n.get(1) or table.get((label, "stock"), {}).get(1)
         L.append(f"| {label}, {vname} | " + " | ".join((f"{per_n[n]} ({per_n[n] / one:.2f}x)" if one else str(per_n[n])) if n in per_n else ""
                                                    for n in all_n) + " |")
-    L += ["", f"Patch 0014 against the CPU: {n_ok} shapes match, {n_bad} don't.", ""]
+    L += ["", f"Patches 0014 and 0018 against the CPU: {n_ok} shape checks match, {n_bad} don't.", ""]
     if rows:
         L += ["## Glimmer, both cards, thinking on", "", "| setting | tok/s (thinking) | tok/s (JSON) | kept per check | one check | tool calls | coding task |",
               "|---|---|---|---|---|---|---|"]
@@ -5007,10 +5051,13 @@ def cmd_check_cost(args):
                      f"{r.get('check_ms')} ms | {(r.get('tools') or {}).get('score', '-')}/{(r.get('tools') or {}).get('of', '-')} | "
                      + (f"{r['agent'].get('seconds')} s, {'passed' if r['agent'].get('ok') else 'failed'} in {r['agent'].get('steps')} steps"
                         if r.get("agent") else str(r.get("agent_error", ""))[:60]) + " |")
+    if rows:
+        L += ["", (f"start-glimmer.sh now runs **{win['desc']}**. The old one is start-glimmer-before-cost.sh." if win else
+                   "Nothing beat drafting 4 by 5% on both of its runs, so start-glimmer.sh is unchanged.")]
     out = ROOT / "check-cost-results.md"
     out.write_text("\n".join(L) + "\n")
     say("\n" + "\n".join(L))
-    say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
+    say(f"\nWrote {out.name}. Send me that file.")
 
 
 def check_timing(txt):
@@ -6051,7 +6098,7 @@ def main():
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
     sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them, and drafting up to 12 cut by the drafter's confidence")
     sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
-    ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patch 0014's one-read kernel for 9-16 on the Radeon, then Glimmer drafting 4/6/8/12")
+    ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patches 0014 and 0018 on the Radeon, then Glimmer with the fastest")
     ccp.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
     sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
     sub.add_parser("ideas", help="the three cheap tests of the new engine ideas (ideas/README.md); read-only (--hermes-dir DIR)")
