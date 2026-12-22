@@ -82,4 +82,5 @@ Glimmer on both cards, thinking on (kept per check here averages every request o
 
 - **The Radeon cliff was real:** past 8 positions llama.cpp's Radeon kernels cost 5.5x one position. Patch 0014 cuts that to 1.7-3.2x, matches the CPU on all 36 shapes, and makes drafting 8 1.9x faster. It does not beat drafting 4, so start-glimmer.sh stays as it is (drafting 4 never uses it).
 - **At 5 positions the kernels are not the wall:** the weights cost 1.20x (Radeon) and 1.28x (1080 Ti) of one token.
-- **The new walls:** DFlash-2 keeps barely more when it drafts more (3.73 at 6, 3.94 at 12), and the 1080 Ti jumps from 1.28x at 5 positions to 1.73x at 6, which is most of why drafting 6 loses.
+- **The new walls:** DFlash-2 keeps barely more when it drafts more (3.73 at 6, 3.94 at 12). The 1080 Ti jumps from 1.28x at 5 positions to 1.73x at 6, but with its share of the layers the weights explain only about 13 ms of the 37 ms a check grows from drafting 4 to 6 (on paper: 37 ms of weights at 5 positions, 50 ms at 7).
+- **Next:** time the pieces of one check (the drafter, the big model, sampling and the rest) at drafting 4, 6 and 8, to find the other 24 ms.
