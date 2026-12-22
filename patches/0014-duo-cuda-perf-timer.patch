@@ -1,0 +1,163 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 354f0bd9d..28a10a5c3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2692,6 +2692,103 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ #endif // USE_CUDA_GRAPH
+ 
++// duo-engine: DUO_CUDA_PERF=1 times every kernel of a written token on this card, like Vulkan's GGML_VK_PERF_LOGGER, and
++// prints the totals every 16 written tokens as "CUDA Timings:". Only without CUDA graphs (it needs each kernel on its own)
++static bool duo_cuda_perf_on() {
++    static const bool on = [] {
++        const char * e = getenv("DUO_CUDA_PERF");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++static std::string duo_cuda_perf_name(const ggml_cgraph * cgraph, int i0, int i1) {
++    std::string fused;
++    for (int j = i0; j <= i1; ++j) {
++        fused += (j > i0 ? "+" : "") + std::string(ggml_op_name(cgraph->nodes[j]->op));
++    }
++    for (int j = i0; j <= i1; ++j) {
++        const ggml_tensor * n = cgraph->nodes[j];
++        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
++            std::string name = ggml_op_name(n->op);
++            const bool id = n->op == GGML_OP_MUL_MAT_ID;
++            if ((!id && n->src[1]->ne[1] == 1) || (id && n->src[2]->ne[1] == 1)) {
++                name += "_VEC";
++            }
++            name += std::string(" ") + ggml_type_name(n->src[0]->type) + " m=" + std::to_string(n->ne[0]) + " n=" +
++                    std::to_string(n->ne[1]) + " k=" + std::to_string(n->src[1]->ne[0]);
++            if (id) {
++                name += " n_expert=" + std::to_string(n->src[0]->ne[2]);
++                if (n->src[2]->ne[1] > 1) {
++                    name += " batch=" + std::to_string(n->src[2]->ne[1]);
++                }
++            }
++            return (i1 > i0 ? fused + " " : std::string()) + name;
++        }
++    }
++    return fused;
++}
++
++struct duo_cuda_perf_state {
++    std::vector<cudaEvent_t> ev;
++    std::vector<std::string> names;
++    std::map<std::string, std::pair<int, double>> acc;
++    int tokens = 0;
++};
++
++static duo_cuda_perf_state & duo_cuda_perf() {
++    static duo_cuda_perf_state st;
++    return st;
++}
++
++static void duo_cuda_perf_mark(cudaStream_t stream) {
++    auto & st = duo_cuda_perf();
++    cudaEvent_t e;
++    CUDA_CHECK(cudaEventCreate(&e));
++    CUDA_CHECK(cudaEventRecord(e, stream));
++    st.ev.push_back(e);
++}
++
++static void duo_cuda_perf_finish(cudaStream_t stream, bool decode) {
++    auto & st = duo_cuda_perf();
++    if (st.ev.empty()) {
++        return;
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    if (decode) {
++        for (size_t i = 0; i + 1 < st.ev.size() && i / 2 < st.names.size(); i += 2) {
++            float ms = 0.0f;
++            CUDA_CHECK(cudaEventElapsedTime(&ms, st.ev[i], st.ev[i + 1]));
++            auto & a = st.acc[st.names[i / 2]];
++            a.first += 1;
++            a.second += ms * 1000.0;
++        }
++        st.tokens++;
++    }
++    for (cudaEvent_t e : st.ev) {
++        CUDA_CHECK(cudaEventDestroy(e));
++    }
++    st.ev.clear();
++    st.names.clear();
++    if (decode && st.tokens >= 16) {
++        std::string out = "----------------\nCUDA Timings:\n";
++        double total = 0.0;
++        for (const auto & kv : st.acc) {
++            char buf[512];
++            snprintf(buf, sizeof(buf), "%s: %d x %.3f us = %.2f us\n", kv.first.c_str(), kv.second.first,
++                     kv.second.second / kv.second.first, kv.second.second);
++            out += buf;
++            total += kv.second.second;
++        }
++        char buf[128];
++        snprintf(buf, sizeof(buf), "Total time: %.2f us. (%d written tokens)\n", total, st.tokens);
++        out += buf;
++        GGML_LOG_INFO("%s", out.c_str());
++        st.acc.clear();
++        st.tokens = 0;
++    }
++}
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -2797,6 +2894,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 stream_ctx.concurrent_events.clear();
+             }
+ 
++            const bool duo_perf = duo_cuda_perf_on() && !use_cuda_graph;
++            bool duo_decode = false;
++            if (duo_perf) {  // a written token: its expert ops read one token's ids, and none reads more
++                bool any_one = false, any_more = false;
++                for (int j = 0; j < cgraph->n_nodes; j++) {
++                    const ggml_tensor * n = cgraph->nodes[j];
++                    if (n->op == GGML_OP_MUL_MAT_ID) {
++                        (n->src[2]->ne[1] == 1 ? any_one : any_more) = true;
++                    }
++                }
++                duo_decode = any_one && !any_more;
++            }
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -2850,7 +2959,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+ 
++                if (duo_decode) {
++                    duo_cuda_perf_mark(cuda_ctx->stream());
++                }
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
++                if (duo_decode && nodes_to_skip != 0) {
++                    duo_cuda_perf_mark(cuda_ctx->stream());
++                    duo_cuda_perf().names.push_back(duo_cuda_perf_name(cgraph, i, i + nodes_to_skip));
++                }
+ 
+                 // only the first node of a fused group can join
+                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+@@ -2889,6 +3005,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+                 GGML_ASSERT(ok);
++                if (duo_decode) {
++                    duo_cuda_perf_mark(cuda_ctx->stream());
++                    duo_cuda_perf().names.push_back(duo_cuda_perf_name(cgraph, i, i));
++                }
+ 
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+@@ -2896,6 +3016,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+             }
+ 
+             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
++            if (duo_perf) {
++                duo_cuda_perf_finish(cuda_ctx->stream(), duo_decode);
++            }
+         }
+ 
+ #ifdef USE_CUDA_GRAPH

@@ -5295,11 +5295,13 @@ def layer_devices(txt, lay, order):
     return dev, f"worked out from each card's model buffer (matched to within {best[0] / 2**20:.0f} MiB)"
 
 
-def moe_vk_perf(txt, radeon_layers, exp_per_layer):
-    """GGML_VK_PERF_LOGGER reports while writing, per token: each kind of Radeon kernel's calls, us and GB/s"""
-    blocks = re.findall(r"Vulkan Timings:\n(.*?)\nTotal time: ([\d.e+]+) us", txt, re.S)
+def moe_vk_perf(txt, radeon_layers, exp_per_layer, header="Vulkan Timings", gbs_card=None):
+    """a kernel timer's reports while writing, per token: each kind of kernel's calls, us and GB/s. The Radeon's comes from
+    GGML_VK_PERF_LOGGER, the 1080 Ti's from patch 0014 (DUO_CUDA_PERF, header "CUDA Timings", with its token count)"""
+    gbs_card = gbs_card or CARD_GBS["amd"]
+    blocks = re.findall(header + r":\n(.*?)\nTotal time: ([\d.e+]+) us\.?(?: \((\d+) written tokens\))?", txt, re.S)
     keep = []
-    for body, total in blocks:
+    for body, total, *ntok in blocks:
         lines = re.findall(r"^(.*?): (\d+) x ([\d.e+-]+) us = ([\d.e+-]+) us", body, re.M)
         names = [n for n, *_ in lines]
         # a written token: its expert mat-vecs read one token's ids (MUL_MAT_ID_VEC), and no expert op covers a batch.
@@ -5307,15 +5309,15 @@ def moe_vk_perf(txt, radeon_layers, exp_per_layer):
         prompt = any(re.search(r"MUL_MAT_ID\S* .*batch=\d+", n) for n in names)
         if not lines or prompt or not any("MUL_MAT_ID_VEC" in n for n in names):
             continue
-        keep.append(lines)
+        keep.append((lines, int(ntok[0]) if ntok and ntok[0] else None))
     keep = keep[1:] if len(keep) > 2 else keep
     if not keep:
         return {}
     classes, toks = {}, 0.0
-    for lines in keep:
+    for lines, ntok in keep:
         exp_calls = sum(int(c) for n, c, _, _ in lines if "MUL_MAT_ID" in n)
-        per = MOE_FREQ
-        if radeon_layers and exp_per_layer and exp_calls:
+        per = ntok or MOE_FREQ
+        if not ntok and radeon_layers and exp_per_layer and exp_calls:
             per = max(1, round(exp_calls / (radeon_layers * exp_per_layer)))
         toks += per
         for name, calls, _, us in lines:
@@ -5349,7 +5351,7 @@ def moe_vk_perf(txt, radeon_layers, exp_per_layer):
         row = {"calls": round(c["calls"] / toks, 1), "ms": round(c["us"] / toks / 1000, 3)}
         if c["bytes"] and c["us"]:
             row["gbs"] = round(c["bytes"] / (c["us"] * 1e-6) / 1e9)
-            row["ideal_ms"] = round(c["bytes"] / toks / (CARD_GBS["amd"] * 1e9) * 1000, 3)
+            row["ideal_ms"] = round(c["bytes"] / toks / (gbs_card * 1e9) * 1000, 3)
         row["top"] = sorted(((n, round(v[1] / toks / 1000, 3), round(v[0] / toks, 1)) for n, v in c["kinds"].items()),
                             key=lambda x: -x[1])[:4]
         out[cls] = row
@@ -5360,12 +5362,12 @@ def moe_vk_perf(txt, radeon_layers, exp_per_layer):
 def cuda_graphs_in_build(work, bld, jobs, env):
     """whether the built engine has patch 0013: in the source, and in the CUDA library itself (rebuilt once if not)"""
     src = work / "llama.cpp" / "ggml" / "src" / "ggml-cuda" / "ggml-cuda.cu"
-    if not src.is_file() or "DUO_CUDA_GRAPHS_OLD" not in src.read_text(errors="replace"):
+    if not src.is_file() or not all(m in src.read_text(errors="replace") for m in ("DUO_CUDA_GRAPHS_OLD", "DUO_CUDA_PERF")):
         return "missing from the source: the patch did not apply"
     def in_binary():
         for f in list(bld.rglob("libggml-cuda*.so*")) + [bld / "bin" / "llama-server"]:
             try:
-                if f.is_file() and b"duo cuda graphs" in f.read_bytes():
+                if f.is_file() and b"CUDA Timings" in f.read_bytes():
                     return True
             except OSError:
                 pass
@@ -5380,16 +5382,6 @@ def cuda_graphs_in_build(work, bld, jobs, env):
     log = work / "logs" / "build-patches.log"
     run(["cmake", "--build", bld, "-j", str(jobs), "--target", "llama-server"], env=benv, log=log)
     return "in the build (rebuilt now)" if in_binary() else f"still not in the built engine, see {log}"
-
-
-def duo_graph_counts(txt):
-    """patch 0013's own count: steps that ran as a CUDA graph out of all the 1080 Ti's steps"""
-    rows = re.findall(r"duo cuda graphs: (\d+) of (\d+) steps ran as a graph \((\d+) captured anew\), (\d+) with graphs off, "
-                      r"(\d+) not compatible, (\d+) warming up", txt)
-    if not rows:
-        return None
-    tot = [sum(int(r[i]) for r in rows) for i in range(6)]
-    return {"graph": tot[0], "total": tot[1], "captured": tot[2], "off": tot[3], "incompatible": tot[4], "warming": tot[5]}
 
 
 def cmd_moe_time(args):
@@ -5409,7 +5401,7 @@ def cmd_moe_time(args):
     if cfg.get("cuda") and main_nv:
         env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
     graphs_build = cuda_graphs_in_build(work, bld, args.jobs, env) if cfg.get("cuda") else "no CUDA build"
-    say(f"  patch 0013 (CUDA graphs on the 1080 Ti): {graphs_build}")
+    say(f"  patches 0013-0014 (1080 Ti graphs and kernel timer): {graphs_build}")
     stop_ollama()  # the engine and its watchers start again when this ends, however it ends
     amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
     nv = nv_cuda or nv_vk
@@ -5419,8 +5411,8 @@ def cmd_moe_time(args):
     ctx = args.ctx if "--ctx" in sys.argv else 32768
     argv = ["--device", devices, "-c", str(ctx), "-np", "1"] + BASE + ["-ub", "512", "-b", "2048", "--fit", "on"]
     base_env = dict(env, DUO_FAST_HANDOFF="1", **kernel_env(work))
-    say(f"  {devices}, context {ctx // 1024}K, no drafter. Four loads of about two minutes each: each card's part of a "
-        "token, the same with CUDA graphs on the 1080 Ti, llama.cpp's own again for the noise, and each kernel on the Radeon.")
+    say(f"  {devices}, context {ctx // 1024}K, no drafter. Two loads of about two minutes each: each card's part of a "
+        "token, then each kernel on both cards.")
 
     def load(name, e):
         log = logs / f"moe-time-{name}.log"
@@ -5439,10 +5431,10 @@ def cmd_moe_time(args):
     t = load("timing", {"DUO_SPLIT_TIMING": "64"})
     if not t["ok"]:
         die(f"the model didn't run: {t.get('error')}. Log: {logs / 'moe-time-timing.log'}")
-    # patch 0013: CUDA graphs on the 1080 Ti (llama.cpp turns them off below Volta), then llama.cpp's own again for the noise
-    g = load("timing-graphs", {"DUO_SPLIT_TIMING": "64", "DUO_CUDA_GRAPHS_OLD": "1"}) if nv and nv["id"].startswith("CUDA") else None
-    t2 = load("timing-again", {"DUO_SPLIT_TIMING": "64"}) if g else None
-    p = load("kernels", {"GGML_VK_PERF_LOGGER": "1", "GGML_VK_PERF_LOGGER_FREQUENCY": str(MOE_FREQ)})
+    # CUDA graphs on the 1080 Ti (patch 0013) ran on Dec 21 and changed nothing: 2012 of 2048 steps were graphs, 7.4 ms either way.
+    # So the 1080 Ti's time is in its kernels, and patch 0014 times each of them
+    p = load("kernels", {"GGML_VK_PERF_LOGGER": "1", "GGML_VK_PERF_LOGGER_FREQUENCY": str(MOE_FREQ),
+                         **({"DUO_CUDA_PERF": "1"} if nv and nv["id"].startswith("CUDA") else {})})
 
     n_layer = len(lay["layers"])
     order = [amd["id"]] + ([nv["id"]] if nv else [])
@@ -5509,48 +5501,33 @@ def cmd_moe_time(args):
         L += ["", "Slowest kernels of each kind:", ""]
         for cls, r in sorted(vk["classes"].items(), key=lambda kv: -kv[1]["ms"]):
             L.append(f"- {cls}: " + "; ".join(f"{n} {ms} ms ({c}x)" for n, ms, c in r["top"]))
-    elif not p["ok"]:
+    cu = moe_vk_perf(p["txt"], per_dev.get(nv["id"], {}).get("layers") if nv else None, lay["exp_tensors"],
+                     header="CUDA Timings", gbs_card=CARD_GBS["nvidia"]) if p["ok"] and nv else {}
+    if cu:
+        cud = tm.get(nv["id"])
+        L += ["", "## The 1080 Ti's kernels, per token", "",
+              f"{cu['kernels']} kernels per token, {cu['kernel_ms']:.2f} ms of kernel time"
+              + (f" inside the 1080 Ti's {cud:.2f} ms." if cud else ".")
+              + " (Patch 0014 times each kernel with CUDA events, which adds a little to each.)", "",
+              "| Kind | Kernels | ms | GB/s read | Floor ms |", "|---|---|---|---|---|"]
+        for cls, r in sorted(cu["classes"].items(), key=lambda kv: -kv[1]["ms"]):
+            L.append(f"| {cls} | {r['calls']} | {r['ms']:.3f} | {r.get('gbs', '-')} | {r.get('ideal_ms', '-')} |")
+        L += ["", "Slowest 1080 Ti kernels of each kind:", ""]
+        for cls, r in sorted(cu["classes"].items(), key=lambda kv: -kv[1]["ms"]):
+            L.append(f"- {cls}: " + "; ".join(f"{n} {ms} ms ({c}x)" for n, ms, c in r["top"]))
+    elif p["ok"] and nv and nv["id"].startswith("CUDA"):
+        L += ["", "The 1080 Ti's kernel timer (patch 0014) printed nothing: is the build up to date?"]
+    if not p["ok"]:
         L += ["", f"The kernel timing load failed: {p.get('error')}"]
-    else:
+    elif not vk:
         blocks = re.findall(r"Vulkan Timings:\n(.*?)\nTotal time", p["txt"], re.S)
         L += ["", f"The Radeon's kernel timer printed {len(blocks)} reports, and none looked like a written token. "
               "The last one, for me to read:", "", "```"] + (blocks[-1].splitlines()[:40] if blocks else ["(none)"]) + ["```"]
-    ab = None
-    if g:
-        sp = lambda r: (r.get("decode") or {}).get("tps") if r and r.get("ok") else None
-        base = [x for x in (sp(t), sp(t2)) if x]
-        gt, gon = sp(g), "duo cuda graphs: on" in g["txt"]
-        tg, t2g = split_timing(g["txt"]) if g["ok"] else {}, split_timing(t2["txt"]) if t2 and t2["ok"] else {}
-        noise = round(abs(base[0] - base[1]), 1) if len(base) == 2 else None
-        ref = sum(base) / len(base) if base else None
-        win = bool(gt and ref and gon and gt > ref * 1.03 and (noise is None or gt - ref > noise))
-        ab = {"base": base, "graphs": gt, "on": gon, "noise": noise, "win": win, "cuda_ms": [tm.get(nv["id"]), t2g.get(nv["id"]), tg.get(nv["id"])]}
-        L += ["", "## CUDA graphs on the 1080 Ti (patch 0013)", "",
-              "llama.cpp turns CUDA graphs off on cards older than Volta, so the 1080 Ti launches every kernel of a token on its "
-              "own. DUO_CUDA_GRAPHS_OLD=1 keeps them on.", "",
-              "| Run | Writes tok/s | 1080 Ti ms per token |", "|---|---|---|",
-              f"| llama.cpp's own | {sp(t) or '-'} | {tm.get(nv['id'], '-')} |",
-              f"| CUDA graphs on | {gt or ('failed: ' + ' '.join(str(g.get('error', '')).split())[-120:])} | {tg.get(nv['id'], '-')} |",
-              f"| llama.cpp's own, again | {sp(t2) or '-'} | {t2g.get(nv['id'], '-')} |", ""]
-        cnt = duo_graph_counts(g["txt"]) if g["ok"] else None
-        ab["counts"], ab["build"] = cnt, graphs_build
-        L.append(f"Patch 0013 {graphs_build}.")
-        if cnt:
-            L.append(f"With graphs on, {cnt['graph']} of the 1080 Ti's {cnt['total']} steps ran as a graph ({cnt['captured']} "
-                     f"captured anew), {cnt['incompatible']} weren't compatible with one, {cnt['warming']} were warming up, "
-                     f"{cnt['off']} had graphs off.")
-        if not gon and g["ok"]:
-            L.append("The engine log doesn't show graphs turned on, so this run says nothing about them yet.")
-        elif win:
-            L.append(f"**CUDA graphs win: {round(ref, 1)} -> {gt} tok/s.** The two runs of llama.cpp's own differed by {noise} tok/s. "
-                     "Nothing else was changed: start-glimmer.sh and start-engine.sh are as they were.")
-        else:
-            L.append(f"CUDA graphs don't beat llama.cpp's own by 3% and by more than the noise ({noise} tok/s), so they stay off.")
     report = ROOT / "moe-time-results.md"
     report.write_text("\n".join(L) + "\n")
     (work / "moe-time.json").write_text(json.dumps({"model": str(model), "layout": {k: v for k, v in lay.items() if k != "layers"},
                                                      "per_dev": per_dev, "timing": tm, "tps": tps, "vk": vk,
-                                                     "layer_devices": ldev, "how": ldev_how, "cuda_graphs": ab}, indent=1, default=str))
+                                                     "layer_devices": ldev, "how": ldev_how, "cuda_kernels": cu}, indent=1, default=str))
     say(f"\n  Report: {report}\nDone. Send me moe-time-results.md.")
 
 
