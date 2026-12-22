@@ -129,3 +129,7 @@ If a check of 16 positions comes close to the cost of one token, the next step i
 - **The drafter's confidence cut didn't help:** drafting up to 12 cut under 0.3 sure kept 3.86 per check, against 3.83 for plain drafting 8. DFlash-2 keeps about 3.8 per check however far it drafts.
 - Glimmer: drafting 4 45.5 / 45.4 tok/s (today's setup), patch 0014 at 8 39.7, patch 0018 at 4 / 8 / 12 42.5 / 37.2 / 32.0. start-glimmer.sh unchanged.
 - **What this means:** the wall is now how many guesses the drafter gets right, not the kernels. Wider checks can only pay if the drafter's extra guesses are right more often. A tree of guesses is the one way to get more right from the same drafter, so the next test measures, from the drafter's own scores in real runs, how many tokens a tree of 8 or 16 guesses would have kept, before building it.
+
+## Next: `./install.sh tree-probe`
+
+Patch 0019 (`DUO_DFLASH_TOPK_LOG`) writes the drafter's top 8 candidates at every position of every draft. tree-probe runs Glimmer drafting 15 ahead on 28 real prompts, the tool-call check and the coding task, rebuilds what the big model actually wrote from the checks, and counts how many tokens a check would have kept with a single line of 4, 6, 8, 12 or 15 guesses, a tree of 4-32 guesses picked best-first by the drafter's probabilities, and a tree that starts from half a line of first choices. The line of 15 has to match what the run's own checks kept, which checks the counting.

@@ -5349,6 +5349,189 @@ def cmd_check_fix(args):
     say(f"\nWrote {out.name}. Send me that file.")
 
 
+# ---- tree-probe: what a tree of the drafter's guesses would keep (patch 0019 logs its top candidates) ----
+
+def tree_requests(lines):
+    """the drafts of each reply, in order: a new reply starts when a sequence's draft position goes back"""
+    reqs, cur = [], {}
+    for d in lines:
+        s_ = d.get("seq", 0)
+        if s_ in cur and d["pos0"] > cur[s_][-1]["pos0"]:
+            cur[s_].append(d)
+        else:
+            if s_ in cur:
+                reqs.append(cur[s_])
+            cur[s_] = [d]
+    return reqs + list(cur.values())
+
+
+def tree_truth(req):
+    """the token the big model actually wrote at each position of one reply: each draft's last token, and the drafted
+    tokens the next check kept (they were the drafter's first choice)"""
+    truth = {}
+    for a, b in zip(req, req[1:]):
+        truth[a["pos0"]] = a["last"]
+        kept = b["pos0"] - a["pos0"] - 1
+        for j in range(1, kept + 1):
+            if j - 1 < len(a["top"]) and a["top"][j - 1]:
+                truth[a["pos0"] + j] = a["top"][j - 1][0][0]
+    if req:
+        truth[req[-1]["pos0"]] = req[-1]["last"]
+    return truth
+
+
+def tree_kept(top, true_toks, budget, line=0):
+    """tokens a check would keep with a tree of `budget` guesses built best-first from the drafter's per-position
+    candidates (score = product of its probabilities along the path), counting the big model's own token. With
+    line > 0 the drafter's first choices to that depth go in first and the best other guesses fill the rest."""
+    import heapq
+    chosen = set()
+    heap = []
+    path, score = (), 1.0
+    for i in range(min(line, budget, len(top))):
+        if not top[i]:
+            break
+        path, score = path + (top[i][0][0],), score * top[i][0][1]
+        chosen.add(path)
+    frontier = [((), 1.0)]
+    p0, sc = (), 1.0
+    for i in range(len(path)):
+        p0, sc = p0 + (path[i],), sc * top[i][0][1]
+        frontier.append((p0, sc))
+    for pre, sc in frontier:
+        d_ = len(pre)
+        if d_ < len(top):
+            for tok, p_ in top[d_]:
+                if pre + (tok,) not in chosen:
+                    heapq.heappush(heap, (-sc * p_, d_ + 1, pre + (tok,)))
+    while heap and len(chosen) < budget:
+        neg, depth, path = heapq.heappop(heap)
+        chosen.add(path)
+        if depth < len(top):
+            for tok, p_ in top[depth]:
+                heapq.heappush(heap, (neg * p_, depth + 1, path + (tok,)))
+    kept, path = 0, ()
+    for t in true_toks:
+        path = path + (t,)
+        if path not in chosen:
+            break
+        kept += 1
+    return kept + 1
+
+
+def tree_analysis(path, chains=(4, 6, 8, 12, 15), budgets=(4, 8, 16, 24, 32)):
+    lines = []
+    for l in Path(path).read_text(errors="replace").splitlines():
+        try:
+            lines.append(json.loads(l))
+        except ValueError:
+            pass
+    out = {"drafts": len(lines), "chain": {}, "tree": {}, "half": {}, "logged_kept": None}
+    reqs = [r for r in tree_requests(lines) if len(r) > 2]
+    sums = {("c", n): [0, 0] for n in chains}
+    sums.update({("t", b): [0, 0] for b in budgets})
+    sums.update({("h", b): [0, 0] for b in budgets})
+    logged = [0, 0]
+    for r in reqs:
+        truth = tree_truth(r)
+        for a, b in zip(r, r[1:]):
+            logged[0] += b["pos0"] - a["pos0"]
+            logged[1] += 1
+        for d in r[:-1]:
+            depth = len(d["top"])
+            tt = [truth.get(d["pos0"] + i) for i in range(1, depth + 1)]
+            if None in tt:
+                tt = tt[:tt.index(None)]
+                if len(tt) < depth:
+                    continue  # near the end of a reply, where what came next isn't known
+            for n in chains:
+                k = 0
+                for i in range(min(n, depth)):
+                    if d["top"][i] and d["top"][i][0][0] == tt[i]:
+                        k += 1
+                    else:
+                        break
+                sums[("c", n)][0] += k + 1
+                sums[("c", n)][1] += 1
+            for bgt in budgets:
+                sums[("t", bgt)][0] += tree_kept(d["top"], tt, bgt)
+                sums[("t", bgt)][1] += 1
+                sums[("h", bgt)][0] += tree_kept(d["top"], tt, bgt, line=max(1, bgt // 2))
+                sums[("h", bgt)][1] += 1
+    for (kind, n), (tot, cnt) in sums.items():
+        if cnt:
+            out[{"c": "chain", "t": "tree", "h": "half"}[kind]][n] = round(tot / cnt, 2)
+    out["checks"] = sums[("c", chains[0])][1]
+    out["logged_kept"] = round(logged[0] / logged[1], 2) if logged[1] else None
+    out["replies"] = len(reqs)
+    return out
+
+
+def cmd_tree_probe(args):
+    """the next step's yes or no: logs the drafter's top 8 candidates at every position while Glimmer writes real
+    replies (patch 0019), then counts how many tokens a check would keep with a tree of 4-32 guesses against a
+    single line of 4-15. Read-only for start-glimmer.sh."""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    topk = logs / "tree-probe-topk.jsonl"
+    if topk.exists():
+        topk.unlink()
+    # drafting the drafter's whole block (15) so every position's candidates are there; the cut stays off
+    argv = set_opt(set_opt(set_opt(cur["argv"], "-lv", "4"), "--spec-draft-n-max", "15"), "--spec-draft-p-min", "0")
+    genv = dict(env, **cur["env"], DUO_VK_MMV_COLS="16", DUO_DFLASH_TOPK_LOG=str(topk))
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    prompts = [l.strip() for l in (ROOT / "ideas" / "giant_prompts.txt").read_text().splitlines() if l.strip()]
+    say(f"\n[tree-probe] Glimmer drafting 15 ahead, logging the drafter's top 8 at every position: "
+        f"{len(prompts)} prompts, the tool-call check and the coding task")
+    with Server(bin_dir, gmodel, argv, genv, logs / "tree-probe.log") as s_:
+        for i, pr in enumerate(prompts, 1):
+            body = {"model": "local", "messages": [{"role": "user", "content": pr}], "max_tokens": 700, "temperature": 0}
+            body.update(gextra)
+            try:
+                post(s_.url + "/v1/chat/completions", body, timeout=900)
+            except Exception as e:
+                say(f"     prompt {i} failed: {str(e)[:120]}")
+            if i % 7 == 0:
+                say(f"     {i} of {len(prompts)} prompts")
+        tool_call_check(s_.url, gextra)
+        agent_task(s_.url, gextra)
+    if not topk.exists() or topk.stat().st_size == 0:
+        die(f"the drafter logged nothing: is the build up to date with patch 0019? See {logs / 'tree-probe.log'}")
+    a = tree_analysis(topk)
+    (work / "tree-probe.json").write_text(json.dumps(a, indent=1))
+    # one check's cost on both cards at n positions, from Dec 21's runs (check-time, check-fix, check-cost):
+    # the big model at 5, 7 and 9 positions (9 with patch 0014) and the drafter's call
+    big = {1: 43.7, 5: 52.4, 7: 68.5, 9: 85.7}
+    L = ["# What a tree of DFlash guesses would keep", "", f"Model: {gmodel.name}, both cards, thinking on, temperature 0. "
+         f"{a['replies']} replies, {a['checks']} checks scored. Each check's kept tokens include the big model's own token. "
+         f"The run drafted 15 ahead; its own checks kept {a['logged_kept']} on average, which the 15-long line below should match.", "",
+         "| guesses checked | as a single line | as a tree, best guesses first | as a tree, half a line of first choices then the best others |",
+         "|---|---|---|---|"]
+    for n in sorted(set(a["chain"]) | set(a["tree"])):
+        L.append(f"| {n} | {a['chain'].get(n, '-')} | {a['tree'].get(n, '-')} | {a['half'].get(n, '-')} |")
+    L += ["", "For scale, on Dec 21 one check on both cards cost the big model about " +
+          ", ".join(f"{v} ms at {k} position{'s' if k > 1 else ''}" for k, v in big.items()) +
+          ", plus 11-18 ms for the drafter. A tree only pays if it keeps clearly more than a line of the same size."]
+    out = ROOT / "tree-probe-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
+
+
 GIANT_PAIRS = {
     # name: (giant repos, giant file pattern, small repos, small file pattern, what it is)
     "qwen15": (["Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF", "second-state/Qwen1.5-MoE-A2.7B-Chat-GGUF", "mradermacher/Qwen1.5-MoE-A2.7B-Chat-GGUF"],
@@ -6097,6 +6280,7 @@ def main():
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
     sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them, and drafting up to 12 cut by the drafter's confidence")
+    sub.add_parser("tree-probe", help="what a tree of the drafter's guesses would keep against a single line, from Glimmer's real replies (patch 0019)")
     sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
     ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patches 0014 and 0018 on the Radeon, then Glimmer with the fastest")
     ccp.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
@@ -6125,7 +6309,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -6191,6 +6375,8 @@ def main():
         cmd_check_time(args)
     elif args.cmd == "check-fix":
         cmd_check_fix(args)
+    elif args.cmd == "tree-probe":
+        cmd_tree_probe(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":

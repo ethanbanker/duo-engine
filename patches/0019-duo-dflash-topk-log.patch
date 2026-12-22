@@ -1,0 +1,52 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 79ca8d56b..d47eb63b6 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1381,12 +1381,34 @@ public:
+ 
+             auto & result = *dp.result;
+ 
++            // duo engine (patch 0019): DUO_DFLASH_TOPK_LOG=FILE writes the drafter's top candidates at every block
++            // position, one JSON line per draft, so ./install.sh tree-probe can work out what a tree of guesses would keep
++            static FILE * duo_topk_log = [] {
++                const char * f = getenv("DUO_DFLASH_TOPK_LOG");
++                return f && *f ? fopen(f, "a") : nullptr;
++            }();
++            std::string duo_line;
++            if (duo_topk_log) {
++                duo_line = "{\"seq\":" + std::to_string(seq_id) + ",\"pos0\":" + std::to_string(dp.pos0) +
++                           ",\"last\":" + std::to_string(dp.id_last) + ",\"top\":[";
++            }
++
+             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
+ 
+                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+ 
++                if (duo_topk_log) {
++                    duo_line += i > 1 ? ",[" : "[";
++                    for (int k = 0; k < std::min(8, (int) cur_p->size); ++k) {
++                        char buf[48];
++                        snprintf(buf, sizeof(buf), "%s[%d,%.4f]", k ? "," : "", cur_p->data[k].id, cur_p->data[k].p);
++                        duo_line += buf;
++                    }
++                    duo_line += "]";
++                }
++
+                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                     LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                             seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
+@@ -1404,6 +1426,12 @@ public:
+                 result.push_back(id);
+             }
+ 
++            if (duo_topk_log) {
++                duo_line += "],\"kept_until\":" + std::to_string(result.size()) + "}\n";
++                fputs(duo_line.c_str(), duo_topk_log);
++                fflush(duo_topk_log);
++            }
++
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
+             }
