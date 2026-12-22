@@ -5016,7 +5016,7 @@ def cmd_check_cost(args):
     tps = lambda r: (r.get("think") or {}).get("tps") or 0
     ref = [r for r in rows if r["name"] in ("d4", "d4-again") and r.get("ok")]
     win = None
-    if ref:
+    if len(ref) == 2:
         bar = max(tps(r) for r in ref) * 1.05
         cand = [r for r in rows if r["name"] not in ("d4", "d4-again") and r.get("ok") and tps(r) >= bar
                 and (r.get("tools") or {}).get("score", 0) >= max((x.get("tools") or {}).get("score", 0) for x in ref)]
@@ -5178,7 +5178,34 @@ def cmd_check_time(args):
     say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
 
 
-CM_SHAPES = ((4, 32), (4, 16), (4, 64), (2, 64), (1, 32))  # (subgroups of 32, rows per subgroup) for patch 0020
+# (subgroups of 32, rows per subgroup) for patch 0020. 4x64 is left out on purpose: it needs 56 KiB of shared
+# memory (8 activations + 32 weights + 16 results), past what RDNA3 workgroups usually get, and a pipeline that
+# can't be made can abort the whole test process instead of falling back. 2x32 (20 KiB) takes its place.
+CM_SHAPES = ((4, 32), (4, 16), (2, 32), (2, 64), (1, 32))
+
+
+def cm_shape_ok(rc, out, shapes, cns):
+    """did one matrix-core workgroup shape really run, and match the CPU everywhere it should? Pipelines being
+    made isn't proof: routing or an earlier gate can send the work to stock kernels, which also match the CPU,
+    and then the timing rows measure stock kernels under a matrix-core label. So require patch 0021's dispatch
+    line, a clean exit, no FAIL, and an OK for every (type, shape, positions) that was asked for."""
+    if rc != 0 or "matrix-core check dispatched" not in out:
+        return False
+    if re.search(r"MUL_MAT\(.*\):\s.*FAIL", out):
+        return False
+    got = {(t, int(m), int(n), int(k)) for t, m, n, k in
+           re.findall(r"MUL_MAT\(type_a=(\w+),type_b=f32,m=(\d+),n=(\d+),k=(\d+),[^)]*\):\s.*OK", out)}
+    want = {(t, m, n, k) for (t, m, k) in shapes for n in cns}
+    return want <= got
+
+
+def cm_best_shape(table):
+    """the matrix-core shape to run Glimmer with: fastest at the check sizes the plan actually uses (5, 9, 13 and
+    16 positions for drafting 4, 8, 12 and 15), not fastest summed over every size, which a shape that's slow
+    at drafting 4 but fast at 16 would win while handicapping the depths most likely to be kept"""
+    cms = {v: t for (lab, v), t in table.items() if lab == "7800 XT" and v.startswith("cm-")
+           and all(n in t for n in (5, 9, 13, 16))}
+    return min(cms, key=lambda v: sum(cms[v][n] for n in (5, 9, 13, 16))) if cms else None
 
 
 def cmd_check_cm(args):
@@ -5208,13 +5235,27 @@ def cmd_check_cm(args):
     cur = read_start_glimmer()
     if not cur:
         die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    # a rerun after a matrix-core win (or a shell with these exported) would make the "today" baseline run the
+    # matrix-core kernel too, mislabelling every comparison; each variant below sets what it needs explicitly
+    scrubbed = [k for k in list(env) + list(cur["env"]) if k.startswith(("DUO_VK_CM", "DUO_VK_WIDE")) or k == "DUO_VK_MMV_COLS"]
+    for k in set(scrubbed):
+        env.pop(k, None)
+        cur["env"].pop(k, None)
+    if scrubbed:
+        say(f"\n[check-cm] ignoring {', '.join(sorted(set(scrubbed)))} from the shell/start script for this run, "
+            "so the baseline is really today's kernels")
     gmodel = Path(cur["model"])
-    shapes = {k: v for k, v in matmul_shapes(gmodel).items() if k[0] in ("q4_K", "q5_K", "q6_K")}
-    other = {k: v for k, v in matmul_shapes(gmodel).items() if k not in shapes}
+    all_shapes = matmul_shapes(gmodel)
+    shapes = {k: v for k, v in all_shapes.items() if k[0] in ("q4_K", "q5_K", "q6_K")}
+    other = {k: v for k, v in all_shapes.items() if k not in shapes}
+    other_bytes = {}
+    for (t, m, k), c in other.items():
+        other_bytes[t] = other_bytes.get(t, 0) + c * m * k * BPW.get(t, 4.5) / 8
     if not shapes:
         die(f"couldn't read the weight shapes from {gmodel}")
     say(f"\n[check-cm] {gmodel.name}: {sum(shapes.values())} q4_K, q5_K and q6_K weights in {len(shapes)} shapes"
-        + (f" ({sum(other.values())} other weights stay on today's kernels)" if other else ""))
+        + (f" ({sum(other.values())} other weights stay on today's kernels: " +
+           ", ".join(f"{t} {b / 2**30:.2f} GiB" for t, b in sorted(other_bytes.items())) + ")" if other else ""))
     stop_ollama()
     amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
     if not amd:
@@ -5231,7 +5272,7 @@ def cmd_check_cm(args):
 
     # 1. the matrix-core check against the CPU, at each workgroup shape
     say("\n[check-cm] patch 0020 on the Radeon against the CPU")
-    cns = [2, 5, 8, 9, 12, 16]
+    cns = [2, 5, 8, 9, 12, 13, 16]  # 13 is drafting 12's check size
     cm_ok, made, n_ok, n_bad = {}, False, 0, 0
     for sg, rows in CM_SHAPES:
         e = dict(env, **kenv, **cm_env(sg, rows), DUO_MMV_SHAPES=spec, DUO_MMV_NS=",".join(map(str, cns)))
@@ -5240,9 +5281,12 @@ def cmd_check_cm(args):
         made = made or "matrix-core check pipelines made" in out
         ok = len(re.findall(r"MUL_MAT\(.*\):\s.*OK", out))
         bad = len(re.findall(r"MUL_MAT\(.*\):\s.*FAIL", out))
-        cm_ok[(sg, rows)] = ok > 0 and bad == 0 and "matrix-core check pipelines made" in out
+        cm_ok[(sg, rows)] = cm_shape_ok(rc, out, shapes, cns)
         n_ok, n_bad = n_ok + ok, n_bad + bad
-        say(f"     {sg} subgroups x {rows} rows: {ok} match the CPU, {bad} don't")
+        say(f"     {sg} subgroups x {rows} rows: {ok} match the CPU, {bad} don't"
+            + ("" if cm_ok[(sg, rows)] else f" (not counted: exit {rc}, "
+               + ("no dispatch line, so the matrix-core kernel may never have run" if "matrix-core check dispatched" not in out
+                  else "not every shape reported OK") + ")"))
     if not made:
         say(f"     the Radeon's driver didn't offer 16x16x16 matrix cores in waves of 32, so patch 0020 never ran. See {logs}/check-cm-correct-4x32.log")
 
@@ -5279,8 +5323,7 @@ def cmd_check_cm(args):
                            if per_n else f"no results; see {logs / f'check-cm-{kind}-{vname}.log'}"))
 
     # 3. Glimmer with the fastest correct shape over 5-16 positions
-    cms = {v: t for (lab, v), t in table.items() if lab == "7800 XT" and v.startswith("cm-") and all(n in t for n in range(5, 17))}
-    best_cm = min(cms, key=lambda v: sum(cms[v][n] for n in range(5, 17))) if cms else None
+    best_cm = cm_best_shape(table)
     genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
     gextra = dict(WORKER_THINKING, reasoning_effort="medium")
     base = set_opt(cur["argv"], "-lv", "4")
@@ -5304,6 +5347,10 @@ def cmd_check_cm(args):
                 r["agent_error"] = str(e)[-300:]
             txt = (logs / f"cm-{name}.log").read_text(errors="replace")
             r["mean_len"] = mean_len(txt)
+            r["cm_dispatched"] = "matrix-core check dispatched" in txt
+            r["split"] = split_check(txt)
+            if name.endswith("-cm") and not r["cm_dispatched"]:
+                say("     warning: no matrix-core dispatch line in this run's log, so it didn't run patch 0020")
             th = (r.get("think") or {}).get("tps")
             if th and r["mean_len"]:
                 r["check_ms"] = round(1000 * r["mean_len"] / th, 1)
@@ -5315,13 +5362,15 @@ def cmd_check_cm(args):
     win = None
     if ref:
         bar = max(tps(r) for r in ref) * 1.05
-        cand = [r for r in rows_ if r["name"] not in ("d4", "d4-again") and r.get("ok") and tps(r) >= bar
+        cand = [r for r in rows_ if r["name"] not in ("d4", "d4-again") and r.get("ok") and r.get("cm_dispatched")
+                and tps(r) >= bar
                 and (r.get("tools") or {}).get("score", 0) >= max((x.get("tools") or {}).get("score", 0) for x in ref)
                 and (r.get("agent") or {}).get("ok")]
         if cand:
             win = max(cand, key=tps)
     if win:
-        shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-cm.sh")
+        if not (ROOT / "start-glimmer-before-cm.sh").exists():
+            shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-cm.sh")
         venv = dict(next(v for n, _, _, v in plan if n == win["name"]))
         write_glimmer_start({"name": win["name"], "desc": win["desc"], "argv": win["argv"], "env": dict(cur["env"], **venv)},
                             bin_dir, gmodel, cfg)
@@ -5335,7 +5384,12 @@ def cmd_check_cm(args):
         one = table.get((label, "today"), {}).get(1)
         L.append(f"| {label}, {vname} | " + " | ".join((f"{per_n[n]} ({per_n[n] / one:.2f}x)" if one else str(per_n[n])) if n in per_n else ""
                                                    for n in all_n) + " |")
-    L += ["", f"Patch 0020 against the CPU: {n_ok} shape checks match, {n_bad} don't." + ("" if made else
+    if other:
+        L += ["", "Weights patch 0020 doesn't cover, still on today's kernels at every width: " +
+              ", ".join(f"{t} {b / 2**30:.2f} GiB" for t, b in sorted(other_bytes.items())) +
+              ". The table above is only the covered weights, so whole-check gains will be smaller than its ratios."]
+    L += ["", f"Patch 0020 against the CPU: {n_ok} shape checks match, {n_bad} don't. A shape counts only with "
+          "patch 0021's dispatch line, a clean exit, and an OK for every shape and width asked for." + ("" if made else
           " The driver didn't offer the matrix cores this kernel needs, so it never ran."), ""]
     if rows_:
         L += ["## Glimmer, both cards, thinking on", "", "| setting | tok/s (thinking) | tok/s (JSON) | kept per check | one check | tool calls | coding task |",
@@ -5348,10 +5402,20 @@ def cmd_check_cm(args):
                      f"{r.get('check_ms')} ms | {(r.get('tools') or {}).get('score', '-')}/{(r.get('tools') or {}).get('of', '-')} | "
                      + (f"{r['agent'].get('seconds')} s, {'passed' if r['agent'].get('ok') else 'failed'}" if r.get("agent")
                         else str(r.get("agent_error", ""))[:60]) + " |")
+        for r in rows_:
+            if r.get("ok") and r.get("split"):
+                sp = r["split"]
+                L.append(f"- {r['desc']}: big model {sp.get('full_ms')} ms, drafting {sp.get('drafting_ms')} ms, "
+                         f"feature ingest {sp.get('inject_ms')} ms a check"
+                         + ("" if r["name"] in ("d4", "d4-again") or r.get("cm_dispatched")
+                            else " (no matrix-core dispatch line: this run did not use patch 0020)"))
         L += ["", (f"start-glimmer.sh now runs **{win['desc']}**. The old one is start-glimmer-before-cm.sh." if win else
-                   "Nothing beat drafting 4 by 5% on both of its runs, so start-glimmer.sh is unchanged.")]
+                   "Nothing beat drafting 4 by 5% on both of its runs (with the matrix-core kernel proven dispatched), "
+                   "so start-glimmer.sh is unchanged.")]
     elif not args.kernels_only:
-        L += ["No matrix-core shape passed the CPU check, so Glimmer wasn't run with it and start-glimmer.sh is unchanged."]
+        L += ["No matrix-core shape passed the CPU check with dispatch proven (see the per-shape lines above; "
+              "a shape can match the CPU on stock kernels without the matrix-core kernel ever running), "
+              "so Glimmer wasn't run with it and start-glimmer.sh is unchanged."]
     out = ROOT / "check-cm-results.md"
     out.write_text("\n".join(L) + "\n")
     say("\n" + "\n".join(L))

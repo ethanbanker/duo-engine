@@ -1,0 +1,72 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,6 +1,8 @@
+ #include "ggml-vulkan-common.h"
+ 
++#include <atomic>
+ #include <numeric>
++#include <set>
+ 
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+@@ -1814,7 +1816,14 @@
+     static const uint32_t cols = [] {
+         const char * v = getenv("DUO_VK_MMV_COLS");
+         const int x = v ? atoi(v) : 0;
+-        const uint32_t c = (x >= 1 && x <= (int) mul_mat_vec_max_cols) ? (uint32_t) x : mul_mat_vec_default_cols;
++        uint32_t c = (x >= 1 && x <= (int) mul_mat_vec_max_cols) ? (uint32_t) x : mul_mat_vec_default_cols;
++        // duo engine (patch 0021): asking for the matrix-core check (DUO_VK_CM, patch 0020) also asks for mat-vec
++        // routing up to 16 positions; without it, checks of 9-16 positions go to the tiled kernel and the
++        // matrix-core pipelines are made but never run
++        const char * cm = getenv("DUO_VK_CM");
++        if (cm && atoi(cm) >= 1 && atoi(cm) <= (int) mul_mat_vec_max_cols && c < mul_mat_vec_max_cols) {
++            c = mul_mat_vec_max_cols;
++        }
+         if (c != mul_mat_vec_default_cols) {
+             GGML_LOG_INFO("duo vk: mat-vec kernels take up to %u positions per pass\n", c);
+         }
+@@ -4014,9 +4023,10 @@
+                 // duo engine (patch 0020): the matrix-core check, one per type and number of positions
+                 if (w == DMMV_WG_SIZE_SUBGROUP && duo_vk_cm().min_cols && i + 1 >= duo_vk_cm().min_cols && duo_vk_cm_device(device)) {
+                     const auto & cc = duo_vk_cm();
+-                    static bool duo_cm_said = false;
+-                    if (!duo_cm_said) {
+-                        duo_cm_said = true;
++                    // duo engine (patch 0021): say it once per device, not once per process, so a second
++                    // Vulkan device can't hide whether this one made the pipelines
++                    static std::set<std::string> duo_cm_said;
++                    if (duo_cm_said.insert(device->name).second) {
+                         GGML_LOG_INFO("duo vk: matrix-core check pipelines made on %s\n", device->name.c_str());
+                     }
+                     const struct { ggml_type type; const char * name; size_t len; const char * data; } cm[] = {
+@@ -7160,6 +7170,14 @@
+ 
+     if (b_type == GGML_TYPE_Q8_1 && duo_vk_cm().min_cols && num_cols >= duo_vk_cm().min_cols && duo_vk_wide_type(a_type) &&
+         ctx->device->pipeline_duo_cm_q8_1[a_type][num_cols - 1]) {
++        // duo engine (patch 0021): proof the matrix-core kernel was actually picked, once per process.
++        // "Pipelines made" alone doesn't prove dispatch: routing, an earlier gate, or the tiled kernel can
++        // silently take the work, and then a timing run measures stock kernels under a matrix-core label.
++        static std::atomic<int> duo_cm_dispatches{0};
++        if (duo_cm_dispatches++ == 0) {
++            GGML_LOG_INFO("duo vk: matrix-core check dispatched on %s (%s, %u positions)\n",
++                          ctx->device->name.c_str(), ggml_type_name(a_type), num_cols);
++        }
+         return ctx->device->pipeline_duo_cm_q8_1[a_type][num_cols - 1];
+     }
+ 
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_duo_cm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_duo_cm.comp
+@@ -77,9 +77,10 @@
+         // the workgroup unpacks this superblock of every position's q8_1 activations to f16
+         barrier();
+         [[unroll]] for (uint e0 = 0; e0 < 16 * 64; e0 += BLOCK_SIZE) {
+-            const uint e = e0 + tid;            // word e % 64 of position e / 64
+-            const uint j = e / 64;
+-            const uint w = e % 64;
++            const uint e = e0 + tid;            // word e / 16 of position e % 16 (patch 0021: neighbouring lanes
++            const uint j = e % 16;              // stage neighbouring positions, so their shared-memory writes land
++            const uint w = e / 16;              // in different banks; word-per-lane order put all 32 lanes of a
++                                                // wave in one bank, serialising every staging store)
+             const uint blk = w / 8;             // q8_1 block within the superblock
+             const uint k0 = blk * 32 + (w % 8) * 4;
+             vec4 v = vec4(0.0f);
