@@ -5711,6 +5711,134 @@ def cmd_draft_tune(args):
 
 
 
+def layer_share_argv(cur_argv, share):
+    """start-glimmer.sh's setup with `share`% of Glimmer's layers on the Radeon, the rest on the 1080 Ti, the drafter
+    following --device over both cards as glimmer-split has it, and everything else (KV types included) as it is"""
+    a = drop_opt(drop_opt(cur_argv, "--fit"), "--fit-target")
+    for flag, v in (("-ngl", "999"), ("-sm", "layer"), ("-ts", f"{share},{100 - share}"), ("-ngld", "999")):
+        a = set_opt(a, flag, v)
+    return drop_opt(a, "-devd")
+
+
+def cmd_layer_share(args):
+    """more of Glimmer's layers on the Radeon, now that it has memory to spare. Dec 20's glimmer-split picked 73%
+    with the Radeon at 15.2 GB; on Dec 22 it showed 13.7 GiB in use at 73%. The 1080 Ti reads its share about twice
+    as slowly per layer, so each tenth of the layers moved should save about 3 ms a check at drafting 4. Nothing
+    about the model changes: KV types, drafter and drafting stay as start-glimmer.sh has them. Stops climbing at the
+    first share that fills the Radeon; switches start-glimmer.sh only on a 2% win on full turns with no fewer tool
+    calls."""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    nv = nv_cuda or nv_vk
+    if not (amd and nv):
+        die("this needs both cards visible to the engine")
+    genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    turns = 6 if args.quick else 8
+    nv_uuid = main_nv["uuid"] if main_nv else None
+    idle = card_mem(nv_uuid)
+    base = set_opt(cur["argv"], "-lv", "4")
+    ts = opt_val(cur["argv"], "-ts") or opt_val(cur["argv"], "--tensor-split")
+    say(f"\n[layer-share] Glimmer from start-glimmer.sh (split {ts or 'by --fit'}): more layers on the Radeon until it is full")
+
+    def probe(name, desc, argv):
+        r = quick_probe(name, desc, argv, genv, bin_dir, gmodel, logs, args.scale, amd["id"], extra=gextra,
+                        prefix="share", while_up=lambda: card_mem(nv_uuid))
+        if r.get("ok"):
+            up, buf = r.get("mem_up") or {}, r.get("mib_by_buffer") or {}
+            r["radeon_used"] = round(up["radeon"]) if "radeon" in up else None
+            r["radeon_mib"] = round(up["radeon"] - idle.get("radeon", 0)) if "radeon" in up else buf.get(amd["id"])
+            r["nv_mib"] = round(up["nv"] - idle.get("nv", 0)) if "nv" in up else buf.get(nv["id"])
+            gtt = up.get("radeon_gtt", 0) - idle.get("radeon_gtt", 0) - buf.get("Vulkan_Host", 0)
+            r["spill_risk"] = gtt > 512 or (up.get("radeon") or 0) > RADEON_SAFE_MIB
+            pp, th = (r.get("prompt") or {}).get("tps") or 0, (r.get("think") or {}).get("tps") or 0
+            pr, js = (r.get("decode") or {}).get("tps") or 0, (r.get("json") or {}).get("tps") or 0
+            mix = 2 / (1 / pr + 1 / js) if pr and js else (pr or js)
+            r["est_turn"] = round((2500 / pp if pp else 99) + (GLIMMER_THINK_TOKENS / th if th else 99)
+                                  + (REPLY_TOKENS / mix if mix else 99), 2)
+            txt = (logs / f"share-{name}.log").read_text(errors="replace")
+            r["mean_len"] = mean_len(txt)
+            r["split"] = split_check(txt)
+            say(f"     Radeon {r['radeon_mib']} MiB ({r['radeon_used']} in use{', FULL' if r['spill_risk'] else ''}), "
+                f"1080 Ti {r['nv_mib']} MiB, kept per check {r['mean_len']}, big model "
+                f"{(r['split'] or {}).get('full_ms')} ms a check, estimated turn {r['est_turn']} s")
+        return r
+
+    rows = [probe("now", "start-glimmer.sh as it is", base)]
+    if not rows[0].get("ok"):
+        die("start-glimmer.sh's setup didn't start, see the log above")
+    for share in (77, 81, 85, 89):
+        r = probe(f"share-{share}", f"{share}% of the layers on the Radeon, {100 - share}% on the 1080 Ti",
+                  layer_share_argv(base, share))
+        r["share"] = share
+        rows.append(r)
+        if not r.get("ok") or r.get("spill_risk"):
+            break
+    rows.append(probe("now-again", "start-glimmer.sh again, for the noise", base))
+
+    ref = [r for r in rows if r["name"] in ("now", "now-again") and r.get("ok")]
+    bar = min(r["est_turn"] for r in ref) * 0.98
+    cand = [r for r in rows if r["name"] not in ("now", "now-again") and r.get("ok") and not r.get("spill_risk")
+            and r["est_turn"] <= bar]
+    best = min(cand, key=lambda r: r["est_turn"]) if cand else None
+    full, win = [], None
+    if best:
+        say(f"\n[layer-share] full worker turns: start-glimmer.sh against {best['desc']}")
+        for r in (ref[0], best):
+            full.append(worker_measure(r["name"], r["desc"], r["argv"], gmodel, genv, gextra, bin_dir, logs,
+                                       turns, args.scale, prefix="share"))
+        f0, f1 = full
+        if (f0.get("ok") and f1.get("ok") and f1["turn_fixed"] < f0["turn_fixed"] * 0.98
+                and (f1.get("tools") or {}).get("score", 0) >= (f0.get("tools") or {}).get("score", 0)):
+            win = dict(f1, env=cur["env"])
+            if not (ROOT / "start-glimmer-before-share.sh").exists():
+                shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-share.sh")
+            write_glimmer_start(win, bin_dir, gmodel, cfg)
+    (work / "layer-share.json").write_text(json.dumps({"rows": rows, "full": full}, indent=1, default=str))
+    L = ["# More of Glimmer's layers on the Radeon", "",
+         f"Model: {gmodel.name}. Only the layer split changes; KV types, the drafter and drafting stay as start-glimmer.sh "
+         f"has them. Estimated turn = reading 2,500 new tokens, thinking held at {GLIMMER_THINK_TOKENS} tokens, a "
+         f"{REPLY_TOKENS}-token answer. FULL means the Radeon went past {RADEON_SAFE_MIB} MiB or into system RAM, so that "
+         "row can't win and the climb stops there.",
+         "", "| setup | estimated turn | thinking tok/s | kept per check | big model a check | Radeon MiB (in use) | 1080 Ti MiB |",
+         "|---|---|---|---|---|---|---|"]
+    for r in rows:
+        if not r.get("ok"):
+            L.append(f"| {r['desc']} | failed: {' '.join(str(r.get('error', '')).split())[-100:].replace('|', '/')} | | | | | |")
+            continue
+        L.append(f"| {r['desc']} | {r['est_turn']} s | {(r.get('think') or {}).get('tps')} | {r.get('mean_len')} | "
+                 f"{(r.get('split') or {}).get('full_ms')} ms | {r.get('radeon_mib')} ({r.get('radeon_used')})"
+                 f"{' FULL' if r.get('spill_risk') else ''} | {r.get('nv_mib')} |")
+    if full:
+        L += ["", "## Full worker turns", "", "| setup | turn at fixed thinking | tool calls right |", "|---|---|---|"]
+        for r in full:
+            if r.get("ok"):
+                L.append(f"| {r['desc']} | {r['turn_fixed']} s | {(r.get('tools') or {}).get('score')}/{(r.get('tools') or {}).get('of')} |")
+            else:
+                L.append(f"| {r['desc']} | failed: {' '.join(str(r.get('error', '')).split())[-80:].replace('|', '/')} | |")
+    L += ["", (f"start-glimmer.sh now runs **{win['desc']}**. The old one is start-glimmer-before-share.sh."
+               if win else "Nothing beat start-glimmer.sh by 2% without filling the Radeon, then again on full "
+               "turns with no fewer tool calls, so start-glimmer.sh is unchanged.")]
+    out = ROOT / "layer-share-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. Send me that file.")
+
+
 def cmd_check_fix(args):
     """the 1080 Ti's mat-vec block shapes for 2-8 positions, per weight type (patch 0017), chosen by timing every Glimmer
     weight shape and checked against the CPU; then Glimmer drafting 4 and 6 with and without them, with the drafter's
@@ -6864,6 +6992,7 @@ def main():
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
     sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them, and drafting up to 12 cut by the drafter's confidence")
+    sub.add_parser("layer-share", help="more of Glimmer's layers on the Radeon (77-89%%) until it is full, KV and drafter as now; switches start-glimmer.sh only on a 2%% win on full turns")
     cmp_ = sub.add_parser("check-cm", help="patch 0020: the Radeon's matrix-core check of up to 16 positions against the CPU and today's kernels, then Glimmer drafting 4-15 with it")
     cmp_.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
     sub.add_parser("draft-info", help="what the Glimmer drafter file is (quant, layers, vocab, head, d2t), from its headers alone; seconds, no GPU")
@@ -6897,7 +7026,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe", "check-cm", "draft-info", "draft-tune"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe", "check-cm", "layer-share", "draft-info", "draft-tune"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -6967,6 +7096,8 @@ def main():
         cmd_tree_probe(args)
     elif args.cmd == "check-cm":
         cmd_check_cm(args)
+    elif args.cmd == "layer-share":
+        cmd_layer_share(args)
     elif args.cmd == "draft-info":
         cmd_draft_info(args)
     elif args.cmd == "draft-tune":
