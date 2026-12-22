@@ -58,3 +58,28 @@ Patch 0014 lets the one-read kernels take up to 16 positions (`DUO_VK_MMV_COLS=1
 4. runs Glimmer on both cards drafting 4 (today), 6, 8, and with the wider kernel 8 and 12: writing speed, kept per check, time per check, tool calls and the coding task
 
 `--kernels-only` stops after step 3. start-glimmer.sh is not changed. Results go to `check-cost-results.md`.
+
+## check-cost results, Dec 21, 2026
+
+Every Glimmer weight (417) multiplied once at n positions, as if one card held the whole model:
+
+| card, kernels | n=1 | n=5 | n=6 | n=8 | n=9 | n=12 | n=16 |
+|---|---|---|---|---|---|---|---|
+| 7800 XT, llama.cpp's | 23.3 ms | 1.20x | 1.30x | 1.58x | 5.53x | 5.55x | 5.61x |
+| 7800 XT, patch 0014 (wide) | | | | | 1.74x | 2.30x | 3.19x |
+| 7800 XT, wide, 4 q4_K rows | | 1.20x | 1.31x | 1.63x | 1.78x | 2.31x | 3.20x |
+| 1080 Ti, the engine's | 48.2 ms | 1.28x | 1.73x | 2.13x | 2.24x | 2.24x | 2.25x |
+
+Glimmer on both cards, thinking on (kept per check here averages every request of the probe, so compare it only within this table):
+
+| setting | tok/s thinking | tok/s JSON | kept per check | one check | tool calls | coding task |
+|---|---|---|---|---|---|---|
+| drafting 4 (today) | 46.1 | 48.1 | 2.75 | 59.7 ms | 8/8 | 11.3 s, passed |
+| drafting 6 | 38.7 | 38.5 | 3.73 | 96.4 ms | 8/8 | 11.8 s, passed |
+| drafting 8 | 19.3 | 17.3 | 3.70 | 191.7 ms | 8/8 | 17.7 s, passed |
+| drafting 8, patch 0014 | 36.8 | 36.2 | 3.83 | 104.1 ms | 8/8 | 11.7 s, passed |
+| drafting 12, patch 0014 | 33.8 | 30.7 | 3.94 | 116.6 ms | 7/8 | 11.9 s, passed |
+
+- **The Radeon cliff was real:** past 8 positions llama.cpp's Radeon kernels cost 5.5x one position. Patch 0014 cuts that to 1.7-3.2x, matches the CPU on all 36 shapes, and makes drafting 8 1.9x faster. It does not beat drafting 4, so start-glimmer.sh stays as it is (drafting 4 never uses it).
+- **At 5 positions the kernels are not the wall:** the weights cost 1.20x (Radeon) and 1.28x (1080 Ti) of one token.
+- **The new walls:** DFlash-2 keeps barely more when it drafts more (3.73 at 6, 3.94 at 12), and the 1080 Ti jumps from 1.28x at 5 positions to 1.73x at 6, which is most of why drafting 6 loses.
