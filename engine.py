@@ -5297,7 +5297,7 @@ def layer_devices(txt, lay, order):
 
 def moe_vk_perf(txt, radeon_layers, exp_per_layer, header="Vulkan Timings", gbs_card=None):
     """a kernel timer's reports while writing, per token: each kind of kernel's calls, us and GB/s. The Radeon's comes from
-    GGML_VK_PERF_LOGGER, the 1080 Ti's from patch 0014 (DUO_CUDA_PERF, header "CUDA Timings", with its token count)"""
+    GGML_VK_PERF_LOGGER, the 1080 Ti's from patch 0015 (DUO_CUDA_PERF, header "CUDA Timings", with its token count)"""
     gbs_card = gbs_card or CARD_GBS["amd"]
     blocks = re.findall(header + r":\n(.*?)\nTotal time: ([\d.e+]+) us\.?(?: \((\d+) written tokens\))?", txt, re.S)
     keep = []
@@ -5401,7 +5401,7 @@ def cmd_moe_time(args):
     if cfg.get("cuda") and main_nv:
         env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
     graphs_build = cuda_graphs_in_build(work, bld, args.jobs, env) if cfg.get("cuda") else "no CUDA build"
-    say(f"  patches 0013-0014 (1080 Ti graphs and kernel timer): {graphs_build}")
+    say(f"  patches 0013 and 0015 (1080 Ti graphs and kernel timer): {graphs_build}")
     stop_ollama()  # the engine and its watchers start again when this ends, however it ends
     amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
     nv = nv_cuda or nv_vk
@@ -5432,7 +5432,7 @@ def cmd_moe_time(args):
     if not t["ok"]:
         die(f"the model didn't run: {t.get('error')}. Log: {logs / 'moe-time-timing.log'}")
     # CUDA graphs on the 1080 Ti (patch 0013) ran on Dec 21 and changed nothing: 2012 of 2048 steps were graphs, 7.4 ms either way.
-    # So the 1080 Ti's time is in its kernels, and patch 0014 times each of them
+    # So the 1080 Ti's time is in its kernels, and patch 0015 times each of them
     p = load("kernels", {"GGML_VK_PERF_LOGGER": "1", "GGML_VK_PERF_LOGGER_FREQUENCY": str(MOE_FREQ),
                          **({"DUO_CUDA_PERF": "1"} if nv and nv["id"].startswith("CUDA") else {})})
 
@@ -5508,7 +5508,7 @@ def cmd_moe_time(args):
         L += ["", "## The 1080 Ti's kernels, per token", "",
               f"{cu['kernels']} kernels per token, {cu['kernel_ms']:.2f} ms of kernel time"
               + (f" inside the 1080 Ti's {cud:.2f} ms." if cud else ".")
-              + " (Patch 0014 times each kernel with CUDA events, which adds a little to each.)", "",
+              + " (Patch 0015 times each kernel with CUDA events, which adds a little to each.)", "",
               "| Kind | Kernels | ms | GB/s read | Floor ms |", "|---|---|---|---|---|"]
         for cls, r in sorted(cu["classes"].items(), key=lambda kv: -kv[1]["ms"]):
             L.append(f"| {cls} | {r['calls']} | {r['ms']:.3f} | {r.get('gbs', '-')} | {r.get('ideal_ms', '-')} |")
@@ -5516,7 +5516,7 @@ def cmd_moe_time(args):
         for cls, r in sorted(cu["classes"].items(), key=lambda kv: -kv[1]["ms"]):
             L.append(f"- {cls}: " + "; ".join(f"{n} {ms} ms ({c}x)" for n, ms, c in r["top"]))
     elif p["ok"] and nv and nv["id"].startswith("CUDA"):
-        L += ["", "The 1080 Ti's kernel timer (patch 0014) printed nothing: is the build up to date?"]
+        L += ["", "The 1080 Ti's kernel timer (patch 0015) printed nothing: is the build up to date?"]
     if not p["ok"]:
         L += ["", f"The kernel timing load failed: {p.get('error')}"]
     elif not vk:
