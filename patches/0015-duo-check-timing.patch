@@ -1,5 +1,5 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 12342c67b..ddaa5e7ff 100644
+index 12342c67b..d6f4c0b04 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,6 +1,8 @@
@@ -11,21 +11,22 @@ index 12342c67b..ddaa5e7ff 100644
  
  #include "ggml.h"
  #include "llama-arch.h"
-@@ -2450,7 +2452,12 @@ struct duo_gap_timer {
+@@ -2450,7 +2452,13 @@ struct duo_gap_timer {
      }
      llama_context * ctx;
      int64_t t0;
 -    duo_gap_timer(llama_context * c) : ctx(c), t0(ggml_time_us()) {
 +    int n_tok = 0;
++    bool inject = false;
 +    // duo engine (patch 0015): the same timing split by context (the big model and the drafter each have one) and by
 +    // how many tokens each decode carried, so one drafter check can be split into its pieces
 +    struct per_ctx { int idx = 0; std::string name; std::map<int, std::pair<int, int64_t>> by_n; };
 +    static std::map<const llama_context *, per_ctx> & ctxs() { static std::map<const llama_context *, per_ctx> m; return m; }
-+    duo_gap_timer(llama_context * c, int n_tokens) : ctx(c), t0(ggml_time_us()), n_tok(n_tokens) {
++    duo_gap_timer(llama_context * c, int n_tokens, bool inj) : ctx(c), t0(ggml_time_us()), n_tok(n_tokens), inject(inj) {
          if (last_end() > 0) {
              const int64_t g = t0 - last_end();
              if (g < 200000) { gap_us() += g; n_gap()++; }
-@@ -2461,7 +2468,30 @@ struct duo_gap_timer {
+@@ -2461,7 +2469,32 @@ struct duo_gap_timer {
          const int64_t t1 = ggml_time_us();
          dec_us() += t1 - t0;
          last_end() = t1;
@@ -38,7 +39,8 @@ index 12342c67b..ddaa5e7ff 100644
 +                pc.name = ctx->get_model().arch_name() + ", " + std::to_string(ctx->get_model().hparams.n_layer()) + " layers";
 +                it = m.emplace(ctx, pc).first;
 +            }
-+            auto & b = it->second.by_n[std::min(n_tok, 64)];
++            // injection decodes (the drafter taking the big model's features) count apart from token decodes: key 100 + n
++            auto & b = it->second.by_n[(inject ? 100 : 0) + std::min(n_tok, 64)];
 +            b.first++;
 +            b.second += t1 - t0;
 +        }
@@ -47,7 +49,8 @@ index 12342c67b..ddaa5e7ff 100644
 +                std::string line;
 +                for (auto & b : kv.second.by_n) {
 +                    char buf[96];
-+                    snprintf(buf, sizeof(buf), " n=%d: %d x %.2f ms;", b.first, b.second.first, b.second.second / 1000.0 / std::max(1, b.second.first));
++                    snprintf(buf, sizeof(buf), " %sn=%d: %d x %.2f ms;", b.first >= 100 ? "inject " : "", b.first % 100, b.second.first,
++                             b.second.second / 1000.0 / std::max(1, b.second.first));
 +                    line += buf;
 +                }
 +                LLAMA_LOG_INFO("duo check timing: context %d (%s):%s\n", kv.second.idx, kv.second.name.c_str(), line.c_str());
@@ -56,12 +59,13 @@ index 12342c67b..ddaa5e7ff 100644
              LLAMA_LOG_INFO("duo gap timing: %d decodes, in decode %.2f ms avg, cards idle between decodes %.3f ms avg over %d gaps, idle share %.1f%%\n",
                      n(), dec_us() / 1000.0 / n(), n_gap() ? gap_us() / 1000.0 / n_gap() : 0.0, n_gap(),
                      100.0 * gap_us() / std::max<int64_t>(1, gap_us() + dec_us()));
-@@ -2479,7 +2509,7 @@ struct duo_gap_timer {
+@@ -2479,7 +2512,8 @@ struct duo_gap_timer {
  int llama_context::decode(const llama_batch_ext & batch_inp) {
      std::optional<duo_gap_timer> duo_gap;
      if (duo_gap_timer::every()) {
 -        duo_gap.emplace(this);
-+        duo_gap.emplace(this, (int) batch_inp.tokens.size());
++        duo_gap.emplace(this, (int) batch_inp.tokens.size(),
++                        batch_inp.n_embd > 0 || (!batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0));
      }
  
      if (!memory) {

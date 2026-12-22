@@ -101,3 +101,8 @@ Glimmer on both cards, thinking on (kept per check here averages every request o
 - **The drafter runs twice per check,** about 6 ms each.
 - Drafting 6 keeps about 36% more per check but each check costs about 33% more, so it breaks even. Deeper drafting can only win if the check stops growing so fast.
 - **What is left is modest:** a 1080 Ti kernel for 6-8 positions and one drafter call per check instead of two might be worth 10-20% together, a rough estimate. Plain writing is 24 tok/s, the memory-speed wall for these weights, and the drafter already gives about 1.9x on top.
+
+## Next: `./install.sh check-fix`
+
+- **The 1080 Ti at 6-8 positions:** patch 0017 lets each weight type pick its own block shape at each number of positions (`DUO_MMVQ_SHAPE`, Pascal only, off unless set). check-fix times every shape on Glimmer's weights, keeps one only 3% or more ahead of today's, checks it against the CPU, then runs Glimmer drafting 4 and 6 with and without it.
+- **The drafter's two calls:** the first takes in the big model's features for the positions just checked, the second drafts the next block. Patch 0015 now times them apart. Merging them into one call means changing how llama.cpp splits a batch (feature rows and tokens together), so it waits until this run shows the first call is worth saving.

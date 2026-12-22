@@ -1,0 +1,88 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 375f478ae..9f379fabe 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,3 +1,5 @@
++#include <string>
++#include <vector>
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -1372,6 +1374,46 @@ static int duo_mmvq_cfg(bool one) {
+     return one ? c1 : cn;
+ }
+ 
++// duo engine (patch 0017): DUO_MMVQ_SHAPE="q6_K:6=5,q5_K:7=2,q4_K:6=14" picks the block shape for one weight type at
++// one number of positions (2-8) on Pascal: 1-8 are llama.cpp's kernel with duo_mmvq_nwarps(c) warps x duo_mmvq_rpb(c) rows,
++// and for q4_K 9-15 also the duo vector kernel. ./install.sh check-fix measures each and writes the fastest here.
++static int duo_mmvq_shape(ggml_type type, int ncols) {
++    static const std::vector<int> table = [] {
++        std::vector<int> t((size_t) GGML_TYPE_COUNT * 9, 0);
++        const char * e = getenv("DUO_MMVQ_SHAPE");
++        if (e == nullptr) {
++            return t;
++        }
++        std::string s = e;
++        size_t pos = 0;
++        while (pos < s.size()) {
++            size_t end = s.find(',', pos);
++            if (end == std::string::npos) {
++                end = s.size();
++            }
++            const std::string item = s.substr(pos, end - pos);
++            pos = end + 1;
++            const size_t c = item.find(':');
++            const size_t q = item.find('=');
++            if (c == std::string::npos || q == std::string::npos || q < c) {
++                continue;
++            }
++            const std::string tname = item.substr(0, c);
++            const int n = atoi(item.substr(c + 1, q - c - 1).c_str());
++            const int v = atoi(item.substr(q + 1).c_str());
++            for (int ti = 0; ti < GGML_TYPE_COUNT; ++ti) {
++                const char * name = ggml_type_name((ggml_type) ti);
++                if (name && tname == name && n >= 2 && n <= 8 && v >= 0 && v <= DUO_MMVQ_NCFG + 7) {
++                    t[(size_t) ti * 9 + n] = v;
++                }
++            }
++        }
++        GGML_LOG_INFO("duo mmvq: block shapes from DUO_MMVQ_SHAPE: %s\n", e);
++        return t;
++    }();
++    return (ncols >= 2 && ncols <= 8) ? table[(size_t) type * 9 + ncols] : 0;
++}
++
+ // duo engine: a q4_K mat-vec for Pascal that reads each block's quants 16 bytes at a time.
+ // llama.cpp's kernel has each thread read two 4-byte words 16 bytes apart; here 8 lanes read one 144-byte q4_K block's
+ // 128 bytes of quants as one 16-byte load each, so a warp reads 4 blocks in 4 coalesced 128-byte rows. Lane l of the 8 takes
+@@ -1840,8 +1882,29 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         }
+     }
+ 
++    if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) {
++        const int want = table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? duo_mmvq_shape(type, ncols_dst) : 0;
++        if (want > 0 && want <= DUO_MMVQ_NCFG) {
++            const int nch = nchannels_dst;
++            bool done = false;
++#define DUO_MMVQ_CASE(N) case N: done = duo_mmvq_try<type, N>(want, fusion, nrows_x, nch, nsamples_dst, warp_size, vx, vy, ids, dst, \
++                type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x, \
++                stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream); break;
++            switch (ncols_dst) {
++                DUO_MMVQ_CASE(2) DUO_MMVQ_CASE(3) DUO_MMVQ_CASE(4)
++                DUO_MMVQ_CASE(5) DUO_MMVQ_CASE(6) DUO_MMVQ_CASE(7) DUO_MMVQ_CASE(8)
++                default: break;
++            }
++#undef DUO_MMVQ_CASE
++            if (done) {
++                return;
++            }
++        }
++    }
++
+     if constexpr (type == GGML_TYPE_Q4_K) {
+-        const int want = table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? duo_mmvq_cfg(ncols_dst == 1) : 0;
++        const int shape = table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? duo_mmvq_shape(type, ncols_dst) : 0;
++        const int want = table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? (shape ? shape : duo_mmvq_cfg(ncols_dst == 1)) : 0;
+         // the duo vector kernel takes the plain case: one matrix, no expert ids, an F32 result, and on one token an
+         // optional gate (the FFN's gate and up in one pass) with no bias or scale
+         const bool plain = ids == nullptr && nchannels_dst == 1 && nsamples_dst == 1 && type_dst == GGML_TYPE_F32 &&
