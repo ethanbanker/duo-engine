@@ -84,3 +84,20 @@ Glimmer on both cards, thinking on (kept per check here averages every request o
 - **At 5 positions the kernels are not the wall:** the weights cost 1.20x (Radeon) and 1.28x (1080 Ti) of one token.
 - **The new walls:** DFlash-2 keeps barely more when it drafts more (3.73 at 6, 3.94 at 12). The 1080 Ti jumps from 1.28x at 5 positions to 1.73x at 6, but with its share of the layers the weights explain only about 13 ms of the 37 ms a check grows from drafting 4 to 6 (on paper: 37 ms of weights at 5 positions, 50 ms at 7).
 - **Next:** time the pieces of one check (the drafter, the big model, sampling and the rest) at drafting 4, 6 and 8, to find the other 24 ms: `./install.sh check-time`, with patch 0015 splitting the decode timer by context and by tokens per decode.
+
+## check-time results, Dec 21, 2026
+
+| setting | tok/s thinking | big model per check | drafter per check (calls) | between decodes | total per check |
+|---|---|---|---|---|---|
+| no drafter | 22.5 | 43.7 ms (1 position) | - | 0.7 ms | 44.3 ms |
+| drafting 4 (today) | 44.3 | 55.4 ms (5 positions) | 12.1 ms (2) | 0.8 ms | about 68 ms |
+| drafting 6 | 39.0 | 74.4 ms (7 positions) | 15.9 ms (2) | 0.8 ms | about 91 ms |
+| drafting 8, patch 0014 | 36.5 | 85.7 ms (9 positions) | 17.9 ms (2) | 0.9 ms | about 104 ms |
+
+(The big model's per-check figure here is its decode at the full check size; the table's own "big model" column also averaged in rare short decodes at the start of each reply, which run 100-270 ms each.)
+
+- **Between decodes is not the problem:** under 1 ms per check.
+- **From drafting 4 to 6 a check grows about 23 ms:** the weights about 13 ms (on paper, about 9 of it on the 1080 Ti, which jumps from 1.28x at 5 positions to 1.95x at 7), the big model's other work about 6 ms, the drafter about 4 ms.
+- **The drafter runs twice per check,** about 6 ms each.
+- Drafting 6 keeps about 36% more per check but each check costs about 33% more, so it breaks even. Deeper drafting can only win if the check stops growing so fast.
+- **What is left is modest:** a 1080 Ti kernel for 6-8 positions and one drafter call per check instead of two might be worth 10-20% together, a rough estimate. Plain writing is 24 tok/s, the memory-speed wall for these weights, and the drafter already gives about 1.9x on top.
