@@ -5358,6 +5358,295 @@ def cmd_check_cm(args):
     say(f"\nWrote {out.name}. Send me that file.")
 
 
+def opt_val(argv, flag):
+    """the value after a flag in a llama-server argv, or None"""
+    return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else None
+
+
+def draft_census(path):
+    """what the DFlash-2 draft file actually is: quant mix, layers, hidden and vocab size, whether it carries its own
+    lm head, a reduced-vocab d2t map, and the selector tensors. Read from the GGUF headers only, no GPU and no server:
+    the drafting call is about 11 ms of a 68 ms check, and which lever can shrink it (a smaller quant, kernel shapes
+    for its weight type, draft-vocab) depends on these facts, which the repo never recorded."""
+    path = Path(path)
+    tensors = gguf_tensors(path)
+    sizes = gguf_tensor_bytes(path)
+    by_type, groups, shapes = {}, {}, {}
+    layers, named = set(), {}
+    for name, t, dims in tensors:
+        b = sizes.get(name, 0)
+        e = by_type.setdefault(t, {"count": 0, "bytes": 0})
+        e["count"] += 1
+        e["bytes"] += b
+        m = re.match(r"blk\.(\d+)\.", name)
+        if m:
+            layers.add(int(m.group(1)))
+            group = "layers"
+        elif name.startswith("selector") or "selector" in name:
+            group = "selector"
+        elif name in ("token_embd.weight",):
+            group = "embedding"
+        elif name in ("output.weight",):
+            group = "lm head"
+        elif name.startswith("fc") or "ctx_mix" in name or name.endswith("output_norm.weight") and "enc" in name:
+            group = "feature ingest (fc)"
+        else:
+            group = "other"
+        groups[group] = groups.get(group, 0) + b
+        if len(dims) == 2 and t != "f32":
+            shapes[(t, dims[1], dims[0])] = shapes.get((t, dims[1], dims[0]), 0) + 1
+        if name in ("token_embd.weight", "output.weight", "d2t") or "selector" in name:
+            named[name] = {"type": t, "dims": dims, "bytes": b}
+    total = sum(sizes.get(n, 0) for n, _, _ in tensors)
+    dominant = max(by_type.items(), key=lambda kv: kv[1]["bytes"])[0] if by_type else None
+    embd = named.get("token_embd.weight", {}).get("dims") or []
+    return {"file": str(path), "name": path.name, "file_bytes": path.stat().st_size, "tensor_bytes": total,
+            "n_tensors": len(tensors), "layers": len(layers), "by_type": by_type, "groups": groups,
+            "shapes": [[t, m, k, c] for (t, m, k), c in sorted(shapes.items())],
+            "named": named, "dominant_type": dominant,
+            "hidden": embd[0] if len(embd) == 2 else None, "vocab": embd[1] if len(embd) == 2 else None,
+            "has_output": "output.weight" in named, "has_d2t": "d2t" in named}
+
+
+def census_lines(c):
+    gib = lambda b: f"{b / 2**30:.2f} GiB"
+    L = [f"Drafter: {c['name']} ({gib(c['file_bytes'])} on disk, {c['n_tensors']} tensors, {c['layers']} layers"
+         + (f", hidden {c['hidden']}, vocab {c['vocab']:,}" if c["hidden"] else "") + ")",
+         f"  dominant weight type: {c['dominant_type']}; own lm head: {'yes' if c['has_output'] else 'no (shares the big model head)'}"
+         f"; reduced-vocab d2t map: {'yes' if c['has_d2t'] else 'no'}"]
+    for t, e in sorted(c["by_type"].items(), key=lambda kv: -kv[1]["bytes"]):
+        L.append(f"  {t:6s} {e['count']:4d} tensors, {gib(e['bytes'])}")
+    for g, b in sorted(c["groups"].items(), key=lambda kv: -kv[1]):
+        if b:
+            L.append(f"  {g}: {gib(b)}")
+    for name, e in sorted(c["named"].items()):
+        L.append(f"  {name}: {e['type']} {e['dims']} ({gib(e['bytes'])})")
+    return L
+
+
+def draft_requant_targets(c):
+    """smaller copies worth trying, from the drafter's dominant type. The big model verifies every guess, so a worse
+    drafter can only cost kept tokens, never correctness; the tuner measures that trade. Empty when already tiny."""
+    t = (c.get("dominant_type") or "").lower()
+    if t in ("f32", "f16", "bf16", "q8_0", "q8_1"):
+        return ["Q4_0", "Q4_K"]
+    if t in ("q6_k", "q5_k", "q5_0", "q5_1"):
+        return ["Q4_0", "Q3_K_M"]
+    if t in ("q4_0", "q4_1", "q4_k"):
+        return ["Q3_K_M", "Q2_K"]
+    return []
+
+
+def requant_draft(draft, quant, bin_dir, env, work):
+    """a smaller copy of the drafter at the given quant, made with llama-quantize (built here if missing), or None"""
+    draft = Path(draft)
+    out = draft.with_name(re.sub(r"(?i)(bf16|f16|q8_0|q6_k|q5_k|q4_0|q4_k|q3_k_m|q2_k)", quant, draft.name)
+                          if re.search(r"(?i)bf16|f16|q8_0|q6_k|q5_k|q4_0|q4_k|q3_k_m|q2_k", draft.name)
+                          else draft.stem + f"-{quant}.gguf")
+    if out == draft:
+        return None
+    if out.is_file() and out.stat().st_size > 1e6:
+        say(f"  using the {quant} drafter made earlier: {out.name}")
+        return out
+    q = bin_dir / "llama-quantize"
+    if not q.is_file():
+        bld = bin_dir.parent
+        say("  building llama-quantize (a few minutes at most, the engine itself is already built)")
+        benv = dict(env)
+        nvcc = find_nvcc()
+        if nvcc:
+            benv["PATH"] = str(Path(nvcc[0]).parent) + os.pathsep + benv.get("PATH", "")
+        rc, _ = run(["cmake", "--build", str(bld), "-j", str(max(1, (os.cpu_count() or 4) - 2)), "--target", "llama-quantize"],
+                    env=benv, log=work / "logs" / "build-quantize.log")
+        if rc != 0 or not q.is_file():
+            say(f"  couldn't build llama-quantize (see {work / 'logs' / 'build-quantize.log'}), so no smaller drafter is tested")
+            return None
+    say(f"  making a {quant} copy of the drafter: {out.name}")
+    rc, _ = run([str(q), str(draft), str(out), quant], env=env, log=work / "logs" / f"quantize-draft-{quant}.log")
+    if rc != 0 or not out.is_file():
+        say(f"  the {quant} copy failed (see {work / 'logs' / f'quantize-draft-{quant}.log'})")
+        out.unlink(missing_ok=True)
+        return None
+    return out
+
+
+def glimmer_draft_path(args, cur):
+    """the draft file start-glimmer.sh runs (-md), or --glimmer-draft when given"""
+    given = getattr(args, "glimmer_draft", None)
+    if given:
+        return Path(given).expanduser()
+    md = opt_val(cur["argv"], "-md") or opt_val(cur["argv"], "--model-draft")
+    return Path(md).expanduser() if md else None
+
+
+def cmd_draft_info(args):
+    """what the Glimmer drafter file is, from its GGUF headers alone: quant, layers, hidden, vocab, head, d2t, selector.
+    Seconds, read-only, no GPU: run this before draft-tune, whose levers depend on the answers."""
+    work = Path(args.work).expanduser().resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    cur = read_start_glimmer()
+    if not cur and not getattr(args, "glimmer_draft", None):
+        die("no start-glimmer.sh to read the drafter from: run ./install.sh glimmer-tune first, or pass --glimmer-draft PATH")
+    draft = glimmer_draft_path(args, cur or {"argv": []})
+    if not draft or not draft.is_file():
+        die(f"drafter not found: {draft} (pass --glimmer-draft PATH)")
+    c = draft_census(draft)
+    lines = census_lines(c)
+    targets = draft_requant_targets(c)
+    lines.append("  smaller copies draft-tune would try: " + (", ".join(targets) if targets else "none (already at the floor)"))
+    if c["has_d2t"]:
+        lines.append("  note: with a d2t map, patch 0004's DUO_DRAFT_VOCAB is a no-op for this drafter (it guards on !d2t)")
+    say("\n".join(lines))
+    (work / "draft-info.json").write_text(json.dumps(c, indent=1, default=str))
+    out = ROOT / "draft-info-results.md"
+    out.write_text("# The Glimmer drafter, from its file\n\n" + "\n".join(lines) + "\n\n"
+                   "Next: `./install.sh draft-tune` measures smaller copies, placement and draft-vocab on full turns.\n")
+    say(f"\nWrote {out.name}. Send me that file.")
+
+
+def cmd_draft_tune(args):
+    """shrink the drafter's 11 ms: census first, then smaller requantized copies, placement on one card, draft-vocab
+    (patch 0004, with the log line as proof it took), and CUDA graphs on the 1080 Ti share. Each is probed against
+    start-glimmer.sh run before and after (A/B/A); the best then runs full worker turns and replaces start-glimmer.sh
+    only on a 2% win at fixed thinking length with no fewer tool calls. The big model verifies every guess, so a
+    cheaper drafter can only lose kept tokens, which the report shows per setup."""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    draft = glimmer_draft_path(args, cur)
+    if not draft or not draft.is_file():
+        die(f"drafter not found: {draft} (pass --glimmer-draft PATH)")
+    census = draft_census(draft)
+    say("\n[draft-tune] " + "\n[draft-tune] ".join(census_lines(census)))
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    if not amd:
+        die("the Radeon isn't visible to the engine")
+    nv = nv_cuda or nv_vk
+    genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    base = set_opt(cur["argv"], "-lv", "4")
+    turns = 6 if args.quick else 8
+
+    def probe(name, desc, argv, venv=None):
+        r = quick_probe(name, desc, argv, dict(genv, **(venv or {})), bin_dir, gmodel, logs, args.scale, amd["id"],
+                        extra=gextra, prefix="draft", while_up=lambda: card_mem(main_nv["uuid"] if main_nv else None))
+        r["env_extra"] = venv or {}
+        if r.get("ok"):
+            txt = (logs / f"draft-{name}.log").read_text(errors="replace")
+            r["mean_len"] = mean_len(txt)
+            r["split"] = split_check(txt)
+            r["draft_vocab_on"] = "duo draft vocab" in txt
+            sp = r["split"]
+            pp, th = (r.get("prompt") or {}).get("tps") or 0, (r.get("think") or {}).get("tps") or 0
+            pr, js = (r.get("decode") or {}).get("tps") or 0, (r.get("json") or {}).get("tps") or 0
+            mix = 2 / (1 / pr + 1 / js) if pr and js else (pr or js)
+            # thinking held at one length for every setup, as glimmer-split compares them
+            r["est_turn"] = round((2500 / pp if pp else 99) + (GLIMMER_THINK_TOKENS / th if th else 99)
+                                  + (REPLY_TOKENS / mix if mix else 99), 2)
+            say(f"     kept per check {r['mean_len']}; drafting {sp.get('drafting_ms')} ms, feature ingest "
+                f"{sp.get('inject_ms')} ms, big model {sp.get('full_ms')} ms a check")
+        return r
+
+    rows = [probe("now", "start-glimmer.sh as it is", base)]
+    if not rows[0].get("ok"):
+        die("start-glimmer.sh's setup didn't start, see the log above")
+    # 1. smaller copies of the drafter (the output stays exact; only kept tokens can fall)
+    for quant in draft_requant_targets(census):
+        smaller = requant_draft(draft, quant, bin_dir, env, work)
+        if smaller:
+            rows.append(probe(f"draft-{quant.lower()}", f"drafter requantized to {quant} ({smaller.stat().st_size / 2**30:.2f} GiB)",
+                              set_opt(base, "-md", str(smaller))))
+    # 2. placement: all of the drafter on one card. On the Radeon this slowed checks 2.6x on Dec 20 at every share,
+    #    though drafting itself took the same time; rerun it at a 57% main share with memory recorded, so a Radeon
+    #    spill to system RAM (the likely cause) can be told apart from a topology cost. Diagnostic only, never kept.
+    if nv:
+        rows.append(probe("draft-on-1080ti", f"whole drafter on the 1080 Ti ({nv['id']}), main model as now",
+                          set_opt(set_opt(base, "-devd", nv["id"]), "-ngld", "999")))
+    diag = drop_opt(drop_opt(base, "--fit"), "--fit-target")
+    for flag, v in (("-ngl", "999"), ("-sm", "layer"), ("-ts", "57,43"), ("-ngld", "999"), ("-devd", amd["id"])):
+        diag = set_opt(diag, flag, v)
+    r = probe("draft-on-radeon-57", "diagnostic: whole drafter on the Radeon at a 57% main share (Dec 20: checks 2.6x slower)",
+              diag)
+    r["diagnostic"] = True
+    rows.append(r)
+    # 3. draft-vocab (patch 0004): the drafter scores only the most common tokens of the shared head. It is a no-op
+    #    when the drafter carries a d2t map, and the log line is the proof either way, so a silent no-op can't win.
+    if not census["has_d2t"]:
+        for nv_ in (65536, 32768):
+            if census["vocab"] and nv_ >= census["vocab"]:
+                continue
+            rows.append(probe(f"draft-vocab-{nv_ // 1024}k", f"drafter scores only the first {nv_:,} tokens of the shared head",
+                              base, {"DUO_DRAFT_VOCAB": str(nv_)}))
+    # 4. CUDA graphs on the 1080 Ti share (patch 0013): the drafter's small fixed-shape kernels are launch-heavy
+    if nv_cuda:
+        rows.append(probe("draft-cuda-graphs", "CUDA graphs on the 1080 Ti (patch 0013)", base,
+                          {"DUO_CUDA_GRAPHS_OLD": "1"}))
+    rows.append(probe("now-again", "start-glimmer.sh again, for the noise", base))
+
+    ref = [r for r in rows if r["name"] in ("now", "now-again") and r.get("ok")]
+    bar = min(r["est_turn"] for r in ref) * 0.98
+    cand = [r for r in rows if r["name"] not in ("now", "now-again") and not r.get("diagnostic") and r.get("ok")
+            and r["est_turn"] <= bar
+            and not (r["name"].startswith("draft-vocab") and not r.get("draft_vocab_on"))]
+    best = min(cand, key=lambda r: r["est_turn"]) if cand else None
+    full, win = [], None
+    if best:
+        say(f"\n[draft-tune] full worker turns: start-glimmer.sh now against {best['name']}")
+        for r in (ref[0], best):
+            full.append(worker_measure(r["name"], r["desc"], r["argv"], gmodel, dict(genv, **r.get("env_extra", {})),
+                                       gextra, bin_dir, logs, turns, args.scale, prefix="draft"))
+        f0, f1 = full
+        if (f0.get("ok") and f1.get("ok") and f1["turn_fixed"] < f0["turn_fixed"] * 0.98
+                and (f1.get("tools") or {}).get("score", 0) >= (f0.get("tools") or {}).get("score", 0)):
+            win = dict(f1, env=dict(cur["env"], **best.get("env_extra", {})))
+            shutil.copy2(ROOT / "start-glimmer.sh", ROOT / "start-glimmer-before-draft.sh")
+            write_glimmer_start(win, bin_dir, gmodel, cfg)
+    (work / "draft-tune.json").write_text(json.dumps({"census": census, "rows": rows, "full": full}, indent=1, default=str))
+    L = ["# Shrinking the drafter's 11 ms", "", f"Model: {gmodel.name}. " + " ".join(census_lines(census)[:2]),
+         "Estimated turn = reading 2,500 new tokens, plus thinking held at "
+         f"{GLIMMER_THINK_TOKENS} tokens, plus a {REPLY_TOKENS}-token answer. Kept per check and the drafting time come "
+         "from patch 0015's timer. The big model verifies every guess, so a cheaper drafter can only lose kept tokens.",
+         "", "| setup | estimated turn | thinking tok/s | kept per check | drafting | feature ingest | big model a check | Radeon MiB |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        if not r.get("ok"):
+            L.append(f"| {r['desc']} | failed: {' '.join(str(r.get('error', '')).split())[-100:].replace('|', '/')} | | | | | | |")
+            continue
+        sp = r.get("split") or {}
+        L.append(f"| {r['desc']} | {r['est_turn']} s | {(r.get('think') or {}).get('tps')} | {r.get('mean_len')} | "
+                 f"{sp.get('drafting_ms')} ms | {sp.get('inject_ms')} ms | {sp.get('full_ms')} ms | "
+                 f"{(r.get('mib_by_buffer') or {}).get(amd['id'], '?')} |")
+    if any(r["name"].startswith("draft-vocab") for r in rows):
+        on = [r["name"] for r in rows if r.get("draft_vocab_on")]
+        L += ["", "Draft-vocab log line seen in: " + (", ".join(on) if on else
+              "no run, so patch 0004 did not take on this drafter and those rows are the same setup as now.")]
+    if full:
+        L += ["", "## Full worker turns", "", "| setup | turn at fixed thinking | tool calls right |", "|---|---|---|"]
+        for r in full:
+            if r.get("ok"):
+                L.append(f"| {r['desc']} | {r['turn_fixed']} s | {(r.get('tools') or {}).get('score')}/{(r.get('tools') or {}).get('of')} |")
+    L += ["", (f"start-glimmer.sh now runs **{win['desc']}**. The old one is start-glimmer-before-draft.sh."
+               if win else "Nothing beat start-glimmer.sh by 2% on the estimated turn and then on full turns, "
+               "so start-glimmer.sh is unchanged.")]
+    out = ROOT / "draft-tune-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. Send me that file.")
+
+
+
 def cmd_check_fix(args):
     """the 1080 Ti's mat-vec block shapes for 2-8 positions, per weight type (patch 0017), chosen by timing every Glimmer
     weight shape and checked against the CPU; then Glimmer drafting 4 and 6 with and without them, with the drafter's
@@ -6513,6 +6802,8 @@ def main():
     sub.add_parser("check-fix", help="the 1080 Ti's block shapes for 2-8 positions per weight type (patch 0017), then Glimmer drafting 4 and 6 with and without them, and drafting up to 12 cut by the drafter's confidence")
     cmp_ = sub.add_parser("check-cm", help="patch 0020: the Radeon's matrix-core check of up to 16 positions against the CPU and today's kernels, then Glimmer drafting 4-15 with it")
     cmp_.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
+    sub.add_parser("draft-info", help="what the Glimmer drafter file is (quant, layers, vocab, head, d2t), from its headers alone; seconds, no GPU")
+    sub.add_parser("draft-tune", help="shrink the drafter 11 ms: smaller copies, placement, draft-vocab, CUDA graphs, kept only on a full-turn win")
     sub.add_parser("tree-probe", help="what a tree of the drafter's guesses would keep against a single line, from Glimmer's real replies (patch 0019)")
     sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
     ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patches 0014 and 0018 on the Radeon, then Glimmer with the fastest")
@@ -6542,7 +6833,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe", "check-cm"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time", "check-fix", "tree-probe", "check-cm", "draft-info", "draft-tune"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -6612,6 +6903,10 @@ def main():
         cmd_tree_probe(args)
     elif args.cmd == "check-cm":
         cmd_check_cm(args)
+    elif args.cmd == "draft-info":
+        cmd_draft_info(args)
+    elif args.cmd == "draft-tune":
+        cmd_draft_tune(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":
