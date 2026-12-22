@@ -120,6 +120,7 @@ Each one measures on your own cards and only changes a start script when the new
 | `./install.sh kernel-turns` | The chosen 1080 Ti kernels in full turns |
 | `./install.sh radeon-tune` | Radeon q4_K kernel settings |
 | `./install.sh prompt-tune` | How prompts are cut up so both cards read at once |
+| `./install.sh kv-tune` | Buy Radeon layers with KV bytes (share 77-85%, q4 KV funding the move) |
 | `./install.sh two-workers` | Two agent workers at once against one at a time |
 | `./install.sh gaming` | Gaming mode: the small model on the 1080 Ti |
 
