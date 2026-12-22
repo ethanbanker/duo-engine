@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 20d0cb66c..375f478ae 100644
+index 20d0cb66c..c8b72ef95 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1360,6 +1360,12 @@ static void mul_mat_vec_q_moe_launch(
@@ -7,7 +7,7 @@ index 20d0cb66c..375f478ae 100644
  // duo engine: the block shape chosen in the environment, read once: DUO_MMVQ_Q4K_1 (one token), DUO_MMVQ_Q4K_N (2 to 8).
  // 1 to 8 are block shapes for llama.cpp's kernel, 9 to 13 the duo vector kernel below (see duo_mmvq_q4k_vec_pick).
 +static int duo_mmvq_cfg_other(ggml_type type) {
-+    const auto rd = [](const char * name) { const char * e = getenv(name); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG ? v : 0; };
++    const auto rd = [](const char * name) { const char * e = getenv(name); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 3 ? v : 0; };
 +    static const int q8 = rd("DUO_MMVQ_Q8_1"), q5 = rd("DUO_MMVQ_Q5K_1"), q6 = rd("DUO_MMVQ_Q6K_1");
 +    return type == GGML_TYPE_Q8_0 ? q8 : type == GGML_TYPE_Q5_K ? q5 : type == GGML_TYPE_Q6_K ? q6 : 0;
 +}
@@ -15,7 +15,100 @@ index 20d0cb66c..375f478ae 100644
  static int duo_mmvq_cfg(bool one) {
      static const int c1 = [] { const char * e = getenv("DUO_MMVQ_Q4K_1"); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 7 ? v : 0; }();
      static const int cn = [] { const char * e = getenv("DUO_MMVQ_Q4K_N"); const int v = e ? atoi(e) : 0; return v >= 0 && v <= DUO_MMVQ_NCFG + 7 ? v : 0; }();
-@@ -1813,6 +1819,27 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1684,6 +1690,92 @@ static void duo_mmvq_q4k_vec_pick(const int want, const void * vx, const void *
+ #undef DUO_VEC_GO
+ }
+ 
++// duo engine (patch 0016): a q8_0 mat-vec for Pascal that reads the weights 16 bytes at a time. A q8_0 block is 34 bytes
++// (a 2-byte scale, then 32 one-byte weights), so its weights are only 2-byte aligned and llama.cpp's kernel reads each 4 of
++// them as two 2-byte loads. Here a warp copies 32 blocks of a row (1088 bytes, 16-byte aligned when a row has a multiple of
++// 8 blocks) into shared memory with 16-byte loads, then lane b takes block b from there: its scale and its 8 words, put
++// together from 2-byte halves, against the token's q8_1 block. rows_per_warp rows are copied before any is summed, so a
++// warp has their loads in flight together. No __syncthreads: each warp has its own part of the shared memory.
++#define DUO_Q8_CHUNK 32
++#define DUO_Q8_CHUNK_VEC (DUO_Q8_CHUNK*34/16)
++template <int rows_per_warp>
++__launch_bounds__(DUO_VEC_WARPS*WARP_SIZE, 1)
++static __global__ void duo_mmvq_q8_0_vec(const char * __restrict__ x, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
++        const int nb, const int nrows) {
++    __shared__ uint4 sm[DUO_VEC_WARPS][rows_per_warp][DUO_Q8_CHUNK_VEC];
++    const int lane = threadIdx.x;
++    const int w    = threadIdx.y;
++    const int row0 = (blockIdx.x*DUO_VEC_WARPS + w) * rows_per_warp;
++    if (row0 >= nrows) {
++        return;
++    }
++    const int64_t row_bytes = (int64_t) nb * 34;
++    float acc[rows_per_warp];
++#pragma unroll
++    for (int r = 0; r < rows_per_warp; ++r) {
++        acc[r] = 0.0f;
++    }
++    for (int c0 = 0; c0 < nb; c0 += DUO_Q8_CHUNK) {
++        const int  nblk   = min(DUO_Q8_CHUNK, nb - c0);
++        const int  nvec   = nblk * 34 / 16;
++        const bool active = lane < nblk;
++        __syncwarp();
++#pragma unroll
++        for (int r = 0; r < rows_per_warp; ++r) {
++            if (row0 + r < nrows) {
++                const uint4 * src = (const uint4 *) (x + (row0 + r)*row_bytes + (int64_t) c0*34);
++                for (int i = lane; i < nvec; i += WARP_SIZE) {
++                    sm[w][r][i] = src[i];
++                }
++            }
++        }
++        int   u[8];
++        float dy = 0.0f;
++        if (active) {
++            const block_q8_1 * by = y + c0 + lane;
++            const int * q = (const int *) by->qs;
++#pragma unroll
++            for (int t = 0; t < 8; ++t) {
++                u[t] = q[t];
++            }
++            dy = __low2float(by->ds);
++        }
++        __syncwarp();
++        if (active) {
++#pragma unroll
++            for (int r = 0; r < rows_per_warp; ++r) {
++                const uint16_t * s16 = (const uint16_t *) sm[w][r] + lane*17;
++                const float dx = __half2float(*((const half *) s16));
++                int sumi = 0;
++#pragma unroll
++                for (int t = 0; t < 8; ++t) {
++                    const uint32_t v = (uint32_t) s16[1 + 2*t] | ((uint32_t) s16[2 + 2*t] << 16);
++                    sumi = ggml_cuda_dp4a((int) v, u[t], sumi);
++                }
++                acc[r] += dx * dy * (float) sumi;
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < rows_per_warp; ++r) {
++        const float v = warp_reduce_sum<WARP_SIZE>(acc[r]);
++        if (lane == 0 && row0 + r < nrows) {
++            dst[row0 + r] = v;
++        }
++    }
++}
++
++template <int rows_per_warp>
++static void duo_mmvq_q8_0_vec_launch(const void * vx, const void * vy, float * dst, const int ncols_x, const int nrows_x,
++        cudaStream_t stream) {
++    const int  rows_per_block = DUO_VEC_WARPS * rows_per_warp;
++    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, 1, 1);
++    const dim3 block_dims(WARP_SIZE, DUO_VEC_WARPS, 1);
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++    ggml_cuda_kernel_launch(duo_mmvq_q8_0_vec<rows_per_warp>, launch_params, (const char *) vx, (const block_q8_1 *) vy, dst,
++        ncols_x / QK8_0, nrows_x);
++}
++
+ // returns false when no duo block shape applies, so llama.cpp's own launch runs
+ template <ggml_type type, int c_ncols_dst, int cfg = 1>
+ static bool duo_mmvq_try(int want, const ggml_cuda_mm_fusion_args_device & fusion, const int nrows_x, const int nchannels_dst,
+@@ -1813,6 +1905,50 @@ static void mul_mat_vec_q_switch_ncols_dst(
          return;
      }
  
@@ -24,6 +117,29 @@ index 20d0cb66c..375f478ae 100644
 +    // q8_0 and its experts' down weights in q5_K and q6_K, which the 1080 Ti read at about 190 GB/s of its 484
 +    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
 +        const int want = (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) ? duo_mmvq_cfg_other(type) : 0;
++        if constexpr (type == GGML_TYPE_Q8_0) {
++            // 9, 10, 11: the 16-byte q8_0 kernel above with 1, 2 or 4 rows a warp, for one plain matrix (no expert ids, no
++            // fused bias, scale or gate, an F32 result, rows packed one after another and 16-byte aligned)
++            const bool plain = ids == nullptr && nchannels_dst == 1 && nsamples_dst == 1 && type_dst == GGML_TYPE_F32 &&
++                fusion.x_bias == nullptr && fusion.gate == nullptr && fusion.gate_bias == nullptr && fusion.x_scale == nullptr &&
++                fusion.gate_scale == nullptr && fusion.shared_up == nullptr && ncols_x % (8*QK8_0) == 0 &&
++                (int) stride_row_x == (int) ncols_x / QK8_0 && ((uintptr_t) vx % 16) == 0;
++            if (want > DUO_MMVQ_NCFG && plain) {
++                static bool vlogged = false;
++                if (!vlogged) {
++                    vlogged = true;
++                    GGML_LOG_INFO("%s: duo q8_0 16-byte kernel, option %d\n", __func__, want);
++                }
++                if (want == DUO_MMVQ_NCFG + 1) {
++                    duo_mmvq_q8_0_vec_launch<1>(vx, vy, (float *) dst, ncols_x, nrows_x, stream);
++                } else if (want == DUO_MMVQ_NCFG + 2) {
++                    duo_mmvq_q8_0_vec_launch<2>(vx, vy, (float *) dst, ncols_x, nrows_x, stream);
++                } else {
++                    duo_mmvq_q8_0_vec_launch<4>(vx, vy, (float *) dst, ncols_x, nrows_x, stream);
++                }
++                return;
++            }
++        }
 +        if (want > 0 && want <= DUO_MMVQ_NCFG) {
 +            const bool done = duo_mmvq_try<type, 1>(want, fusion, nrows_x, nchannels_dst, nsamples_dst, warp_size, vx, vy, ids, dst,
 +                type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x,

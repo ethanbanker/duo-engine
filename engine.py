@@ -5744,7 +5744,7 @@ def cmd_moe_kernels(args):
         nbytes = sum(c * m * k * BPW[t] / 8 for (_, m, k), c in ts.items())
         say(f"\n[moe-kernels] {t} on the 1080 Ti: {len(ts)} shapes, {nbytes / 1e9:.2f} GB per token across all layers")
         res = {}
-        for c in range(0, DUO_CFGS + 1):
+        for c in range(0, DUO_CFGS + (4 if t == "q8_0" else 1)):  # q8_0 also has patch 0016's 16-byte kernel, 9-11
             e = dict(env, DUO_MMV_SHAPES=spec, DUO_MMV_NS="1", **({key: str(c)} if c else {}))
             row = {"type": t, "cfg": c}
             if c:
@@ -5799,6 +5799,9 @@ DUO_CFG_SHAPES = {1: (1, 1), 2: (2, 1), 3: (4, 1), 4: (8, 1), 5: (1, 2), 6: (2, 
 
 
 def duo_cfg_desc(c):
+    if c > DUO_CFGS:
+        n = (1, 2, 4)[c - DUO_CFGS - 1]
+        return f"16-byte kernel, {n} row{'s' if n > 1 else ''} a warp"
     w, r = DUO_CFG_SHAPES[c]
     return f"{w} warp{'s' if w > 1 else ''} x {r} row{'s' if r > 1 else ''}"
 
@@ -5955,12 +5958,12 @@ def cmd_moe_time(args):
         t2t = split_timing(t2["txt"]) if t2 and t2["ok"] else {}
         noise = round(abs(base[0] - base[1]), 1) if len(base) == 2 else None
         ref = sum(base) / len(base) if base else None
-        seen = bool(tk and re.search(r"duo (q8_0|q5_K|q6_K) mat-vec block shape", tk["txt"]))
+        seen = bool(tk and re.search(r"duo (q8_0|q5_K|q6_K) mat-vec block shape|duo q8_0 16-byte kernel", tk["txt"]))
         win = bool(kt and ref and seen and kt > ref * 1.03 and (noise is None or kt - ref > noise))
         cuid = nv["id"] if nv else "-"
         ab = {"env": kpick, "base": base, "shapes": kt, "seen": seen, "noise": noise, "win": win}
-        L += ["", "## The 1080 Ti's new block shapes in Qwen4 (patch 0016)", "",
-              "Chosen by moe-kernels: " + ", ".join(f"{k}={v}" for k, v in kpick.items()) + ". The kernel table above was "
+        L += ["", "## The 1080 Ti's new kernels in Qwen4 (patch 0016)", "",
+              "Chosen by moe-kernels: " + ", ".join(f"{k}={v} ({duo_cfg_desc(int(v))})" for k, v in kpick.items()) + ". The kernel table above was "
               "timed with them on.", "",
               "| Run | Writes tok/s | 1080 Ti ms per token |", "|---|---|---|",
               f"| llama.cpp's own | {sp(t) or '-'} | {tm.get(cuid, '-')} |",
