@@ -121,3 +121,11 @@ If a check of 16 positions comes close to the cost of one token, the next step i
 - **The 1080 Ti's block shapes:** only Glimmer's q4_K weights run there in this test, and only one shape at one size won (6 positions, 82.7 to 75.5 ms for all q4_K weights). In Glimmer it changed nothing: drafting 4 at 45.8 and 45.4 tok/s, drafting 6 at 40.7 either way. start-glimmer.sh unchanged.
 - **The drafter's two calls:** taking in the big model's features costs 1.6 ms a check, drafting 11.0 ms (2.4 and 15.0 ms at drafting 6). Merging the two calls could save at most 1.6 ms, so it is dropped. The drafting call itself, about a sixth of each check, is a target of its own.
 - This run predates the confidence-cut runs (`--spec-draft-p-min`), which are now in check-cost.
+
+## check-cost results with patch 0018, Dec 21, 2026 (night)
+
+- **Patch 0018 (shared activations) is slower everywhere:** at 5 positions 1.51-1.79x of one token against llama.cpp's 1.21x, at 16 positions 3.67-8.12x against patch 0014's 3.08x. The theory behind it, that re-reading the activations is what makes wide checks cost, is wrong on the Radeon: its caches serve those re-reads well enough. It stays off (it is only on with `DUO_VK_WIDE`).
+- All 216 CPU checks matched, so the numbers are real kernel speeds, not wrong answers.
+- **The drafter's confidence cut didn't help:** drafting up to 12 cut under 0.3 sure kept 3.86 per check, against 3.83 for plain drafting 8. DFlash-2 keeps about 3.8 per check however far it drafts.
+- Glimmer: drafting 4 45.5 / 45.4 tok/s (today's setup), patch 0014 at 8 39.7, patch 0018 at 4 / 8 / 12 42.5 / 37.2 / 32.0. start-glimmer.sh unchanged.
+- **What this means:** the wall is now how many guesses the drafter gets right, not the kernels. Wider checks can only pay if the drafter's extra guesses are right more often. A tree of guesses is the one way to get more right from the same drafter, so the next test measures, from the drafter's own scores in real runs, how many tokens a tree of 8 or 16 guesses would have kept, before building it.
