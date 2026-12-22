@@ -5013,6 +5013,113 @@ def cmd_check_cost(args):
     say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
 
 
+def check_timing(txt):
+    """patch 0015's per-context decode times: {context name: {n tokens: [decodes, total ms]}}, prompt chunks left out"""
+    out = {}
+    for name, body in re.findall(r"duo check timing: context \d+ \(([^)]*)\):(.*)", txt):
+        d = out.setdefault(name.strip(), {})
+        for n, c, ms in re.findall(r"n=(\d+): (\d+) x ([\d.]+) ms", body):
+            n, c, ms = int(n), int(c), float(ms)
+            if n >= 64:
+                continue
+            e = d.setdefault(n, [0, 0.0])
+            e[0] += c
+            e[1] += c * ms
+    return out
+
+
+def split_check(txt):
+    """one drafter check split into its pieces: the big model's decode, the drafter's decodes, and the time between decodes"""
+    ct = check_timing(txt)
+    if not ct:
+        return {}
+    layers = lambda name: int((re.search(r"(\d+) layers", name) or [0, 0])[1])
+    big = max(ct, key=layers)
+    drafters = [k for k in ct if k != big]
+    checks = {n: v for n, v in ct[big].items() if 2 <= n <= 32}
+    n_checks = sum(v[0] for v in checks.values())
+    one = ct[big].get(1, [0, 0.0])
+    r = {"big": big, "drafter": ", ".join(drafters), "checks": n_checks, "single": one[0],
+         "single_ms": round(one[1] / one[0], 2) if one[0] else None,
+         "by_n": {n: round(v[1] / v[0], 2) for n, v in sorted(ct[big].items()) if v[0] and n <= 32}}
+    if n_checks:
+        r["positions"] = round(sum(n * v[0] for n, v in checks.items()) / n_checks, 2)
+        r["big_ms"] = round(sum(v[1] for v in checks.values()) / n_checks, 2)
+        dc = sum(v[0] for k in drafters for n, v in ct[k].items())
+        dm = sum(v[1] for k in drafters for n, v in ct[k].items())
+        r["draft_calls"] = round(dc / n_checks, 2)
+        r["draft_ms"] = round(dm / n_checks, 2)
+        g = gap_timing(txt)
+        if g.get("gap_ms") is not None:
+            r["between_ms"] = round(g["gap_ms"] * (1 + dc / n_checks), 2)
+        r["total_ms"] = round(r["big_ms"] + r["draft_ms"] + r.get("between_ms", 0), 2)
+    return r
+
+
+def cmd_check_time(args):
+    """where one drafter check's time goes, at drafting 4, 6 and 8: the big model's decode, the drafter's decodes, and
+    the time between decodes (sampling, drafting bookkeeping, the server), from patch 0015's timer"""
+    work = Path(args.work).expanduser().resolve()
+    logs = work / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    sysinfo = detect_system()
+    bld, cfg = build(work, args.jobs, want_cuda=not args.no_cuda, archs=cuda_archs(sysinfo.get("nvidia") or []))
+    bin_dir = bld / "bin"
+    env = lib_env(cfg)
+    main_nv, _ = nvidia_roles(sysinfo.get("nvidia") or [])
+    if cfg.get("cuda") and main_nv:
+        env["CUDA_VISIBLE_DEVICES"] = main_nv["uuid"]
+    cur = read_start_glimmer()
+    if not cur:
+        die("no start-glimmer.sh to start from: run ./install.sh glimmer-tune first")
+    gmodel = Path(cur["model"])
+    stop_ollama()
+    amd, nv_cuda, nv_vk = pick_devices(list_devices(bin_dir, env)[0])
+    if not amd:
+        die("the Radeon isn't visible to the engine")
+    genv = dict(env, **cur["env"], DUO_GAP_TIMING="32")
+    gextra = dict(WORKER_THINKING, reasoning_effort="medium")
+    base = set_opt(cur["argv"], "-lv", "4")
+    plan = [("plain", "no drafter", no_spec(base), {}),
+            ("d4", "drafting 4 (start-glimmer.sh now)", base, {}),
+            ("d6", "drafting 6", set_opt(base, "--spec-draft-n-max", "6"), {}),
+            ("d8-wide", "drafting 8, patch 0014 on the Radeon", set_opt(base, "--spec-draft-n-max", "8"), {"DUO_VK_MMV_COLS": "16"})]
+    rows = []
+    for name, desc, argv, venv in plan:
+        r = quick_probe(name, desc, argv, dict(genv, **venv), bin_dir, gmodel, logs, args.scale, amd["id"], extra=gextra,
+                        prefix="ctime", while_up=lambda: card_mem(main_nv["uuid"] if main_nv else None))
+        if r.get("ok"):
+            txt = (logs / f"ctime-{name}.log").read_text(errors="replace")
+            r["split"] = split_check(txt)
+            r["mean_len"] = mean_len(txt)
+            sp = r["split"]
+            say(f"     big model {sp.get('big_ms')} ms for {sp.get('positions')} positions, drafter {sp.get('draft_ms')} ms in "
+                f"{sp.get('draft_calls')} calls, between decodes {sp.get('between_ms')} ms; one token alone {sp.get('single_ms')} ms")
+        rows.append(r)
+    (work / "check-time.json").write_text(json.dumps({"rows": rows}, indent=1, default=str))
+    L = ["# Where one drafter check's time goes", "", f"Model: {gmodel.name}, both cards, thinking on. Times are per check, "
+         "averaged over the probe's requests. Between decodes is sampling, the drafting bookkeeping and the server.", "",
+         "| setting | tok/s (thinking) | kept per check | positions checked | big model | drafter (calls) | between decodes | total | one token alone |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        if not r.get("ok"):
+            L.append(f"| {r['desc']} | failed: {str(r.get('error', ''))[:80]} | | | | | | | |")
+            continue
+        sp = r.get("split") or {}
+        L.append(f"| {r['desc']} | {(r.get('think') or {}).get('tps')} | {r.get('mean_len') or '-'} | {sp.get('positions', '-')} | "
+                 f"{sp.get('big_ms', '-')} ms | {sp.get('draft_ms', '-')} ms ({sp.get('draft_calls', '-')}) | {sp.get('between_ms', '-')} ms | "
+                 f"{sp.get('total_ms', '-')} ms | {sp.get('single_ms', '-')} ms |")
+    L += ["", "Big model's decode time by tokens per decode:", ""]
+    for r in rows:
+        sp = r.get("split") or {}
+        if sp.get("by_n"):
+            L.append(f"- {r['desc']}: " + ", ".join(f"{n}: {ms} ms" for n, ms in sp["by_n"].items()))
+    out = ROOT / "check-time-results.md"
+    out.write_text("\n".join(L) + "\n")
+    say("\n" + "\n".join(L))
+    say(f"\nWrote {out.name}. start-glimmer.sh is unchanged. Send me that file.")
+
+
 GIANT_PAIRS = {
     # name: (giant repos, giant file pattern, small repos, small file pattern, what it is)
     "qwen15": (["Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF", "second-state/Qwen1.5-MoE-A2.7B-Chat-GGUF", "mradermacher/Qwen1.5-MoE-A2.7B-Chat-GGUF"],
@@ -5585,6 +5692,7 @@ def main():
     cr.add_argument("n", type=int, help="smallest stretch to reuse, in tokens, e.g. 256; 0 takes it out")
     sub.add_parser("moe-time", help="where one written token's time goes for Qwen4-35B-A3B on both cards, against each card's memory speed (asks before downloading it; --model for another MoE)")
     sub.add_parser("glimmer-baseline", help="Glimmer on one card vs both, drafter on/off/on the CPU, idle gap, KV by layer type, a 5-step coding task")
+    sub.add_parser("check-time", help="where one drafter check's time goes at drafting 4, 6 and 8: the big model, the drafter, and the time between decodes (patch 0015)")
     ccp = sub.add_parser("check-cost", help="what a drafter check costs on each card at 1-16 positions, patch 0014's one-read kernel for 9-16 on the Radeon, then Glimmer drafting 4/6/8/12")
     ccp.add_argument("--kernels-only", action="store_true", help="only the kernel timings and the check against the CPU, not the Glimmer runs")
     sub.add_parser("giant-test", help="the core hypothesis test (ideas/CORE.md): does a giant MoE need its routed experts only on hard tokens? (--pair qwen15,qwen3)")
@@ -5612,7 +5720,7 @@ def main():
     rp.add_argument("--turns", type=int, default=10)
     rp.add_argument("--api-key")
     argv = sys.argv[1:]
-    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost"):  # these take the main options, so `./install.sh turns --model X` works in any order
+    for c in ("side", "turns", "gaming", "glimmer", "glimmer-tune", "dflash", "profile", "speed", "rebuild", "kernel-bench", "radeon-tune", "glimmer-split", "kernel-turns", "prompt-tune", "two-workers", "ideas", "giant-test", "glimmer-baseline", "check-cost", "check-time"):  # these take the main options, so `./install.sh turns --model X` works in any order
         if c in argv:
             argv = [a for a in argv if a != c] + [c]
     if "kernel-set" in argv:  # it takes two numbers of its own, so it and they go last
@@ -5672,6 +5780,8 @@ def main():
         cmd_glimmer_baseline(args)
     elif args.cmd == "check-cost":
         cmd_check_cost(args)
+    elif args.cmd == "check-time":
+        cmd_check_time(args)
     elif args.cmd == "giant-test":
         cmd_giant_test(args)
     elif args.cmd == "ideas":
