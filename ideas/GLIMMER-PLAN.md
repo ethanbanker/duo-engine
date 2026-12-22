@@ -115,3 +115,9 @@ A pass reads all 14.2 GB of weights once (about 23 ms on the 7800 XT). On paper 
 Patch 0018 (`DUO_VK_WIDE=2`, off unless set) gives each subgroup its own rows and lets the workgroup's subgroups share one copy of the activations in shared memory, so a workgroup covers 16-32 rows per read of the activations. It matches the CPU for q4_K, q5_K and q6_K at 1-16 positions on 5 workgroup shapes (checked here on a software Vulkan driver, not on the Radeon). `./install.sh check-cost` now times it beside llama.cpp's kernels and patch 0014, then runs Glimmer with the fastest shape at drafting 4, 8 and 12 (12 cut where the drafter is under 0.3 sure), and keeps one only for a 5% win over both runs of today's setup (old script kept as start-glimmer-before-cost.sh).
 
 If a check of 16 positions comes close to the cost of one token, the next step is a tree of DFlash guesses checked in one pass (prior art on data-center GPUs: DDTree, arXiv 2604.12989; CAST, arXiv 2610.00321).
+
+## check-fix results, Dec 21, 2026
+
+- **The 1080 Ti's block shapes:** only Glimmer's q4_K weights run there in this test, and only one shape at one size won (6 positions, 82.7 to 75.5 ms for all q4_K weights). In Glimmer it changed nothing: drafting 4 at 45.8 and 45.4 tok/s, drafting 6 at 40.7 either way. start-glimmer.sh unchanged.
+- **The drafter's two calls:** taking in the big model's features costs 1.6 ms a check, drafting 11.0 ms (2.4 and 15.0 ms at drafting 6). Merging the two calls could save at most 1.6 ms, so it is dropped. The drafting call itself, about a sixth of each check, is a target of its own.
+- This run predates the confidence-cut runs (`--spec-draft-p-min`), which are now in check-cost.
